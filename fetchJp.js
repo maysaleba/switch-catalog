@@ -445,7 +445,9 @@ function mergeJpRows(priorRows, fetchedRows, now) {
     if (isNonEmpty(base.supportLanguage) && !merged.supportLanguage) {
       merged.supportLanguage = base.supportLanguage;
     }
-    merged.active_in_base = inBase.has(id);
+    // Legacy JP treated active_in_base as sticky: the append-only base kept
+    // previously-seen games active across runs. Preserve that here.
+    merged.active_in_base = inBase.has(id) || prior.active_in_base === true;
     merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
     if (merged.active_in_base) merged.last_seen_at = now;
     else merged.last_seen_at = merged.last_seen_at || now;

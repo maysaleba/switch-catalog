@@ -184,6 +184,20 @@ test("US merge preserves prior code, sentinel empty string, and tracks membershi
   assert.equal(working.find((row) => row.nsuid_us === "3").active_in_base, true);
 });
 
+test("US merge keeps prior active_in_base sticky like the legacy append-only base", () => {
+  const prior = [
+    { nsuid_us: "1", title: "Still Active", active_in_base: true },
+    { nsuid_us: "2", title: "Inactive Prior", active_in_base: false },
+  ];
+  const fetched = [{ nsuid_us: "3", title: "Fresh" }];
+  const now = "2026-01-01T00:00:00.000Z";
+  const { working, currentNsuids } = us.mergeUsRows(prior, fetched, now);
+  assert.deepEqual([...currentNsuids], ["3"]);
+  assert.equal(working.find((row) => row.nsuid_us === "1").active_in_base, true);
+  assert.equal(working.find((row) => row.nsuid_us === "2").active_in_base, false);
+  assert.equal(working.find((row) => row.nsuid_us === "3").active_in_base, true);
+});
+
 test("US generic url keys are filtered", () => {
   assert.equal(us.isGenericUrlKey("switch", ""), true);
   assert.equal(us.isGenericUrlKey("abc", "https://www.nintendo.com/us/store/products/switch/"), true);
@@ -250,6 +264,20 @@ test("JP merge keeps prior metadata and records fresh membership", () => {
   assert.equal(working[0].last_seen_at, now);
 });
 
+test("JP merge keeps prior active_in_base sticky like the legacy append-only base", () => {
+  const prior = [
+    { nsuid_jp: "D1", title: "Still Active", active_in_base: true },
+    { nsuid_jp: "D2", title: "Inactive Prior", active_in_base: false },
+  ];
+  const fetched = [{ nsuid_jp: "D3", title: "Fresh" }];
+  const now = "2026-01-01T00:00:00.000Z";
+  const { working, currentNsuids } = jp.mergeJpRows(prior, fetched, now);
+  assert.deepEqual([...currentNsuids], ["D3"]);
+  assert.equal(working.find((row) => row.nsuid_jp === "D1").active_in_base, true);
+  assert.equal(working.find((row) => row.nsuid_jp === "D2").active_in_base, false);
+  assert.equal(working.find((row) => row.nsuid_jp === "D3").active_in_base, true);
+});
+
 // ---------------- HK ----------------
 test("HK NSUID extraction and schema mapping", () => {
   assert.equal(hk.extractNsuid("//ec.nintendo.com/HK/zh/titles/70010000012345"), "70010000012345");
@@ -299,4 +327,18 @@ test("HK merge preserves sentinels and enriched fields", () => {
   assert.equal(one.active_in_base, true);
   const two = working.find((row) => row.nsuid_hk === "2");
   assert.equal(two.productCode_hk, "HACPA1234");
+});
+
+test("HK merge keeps prior active_in_base sticky like the legacy append-only base", () => {
+  const prior = [
+    { nsuid_hk: "1", title: "Still Active", active_in_base: true },
+    { nsuid_hk: "2", title: "Inactive Prior", active_in_base: false },
+  ];
+  const fetched = [hk.mapItemToSchema({ title: "Fresh", nsuid: "3", url: "https://three" })];
+  const now = "2026-01-01T00:00:00.000Z";
+  const { working, currentNsuids } = hk.mergeHkRows(prior, fetched, now);
+  assert.deepEqual([...currentNsuids], ["3"]);
+  assert.equal(working.find((row) => row.nsuid_hk === "1").active_in_base, true);
+  assert.equal(working.find((row) => row.nsuid_hk === "2").active_in_base, false);
+  assert.equal(working.find((row) => row.nsuid_hk === "3").active_in_base, true);
 });

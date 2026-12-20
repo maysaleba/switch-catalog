@@ -276,7 +276,9 @@ function mergeUsRows(priorRows, fetchedRows, now) {
     merged.dlcType = pick(base.dlcType, merged.dlcType);
     merged.playerCount = pick(base.playerCount, merged.playerCount);
 
-    merged.active_in_base = inBase.has(id);
+    // Legacy US treated active_in_base as sticky: the append-only base kept
+    // previously-seen games active across runs. Preserve that here.
+    merged.active_in_base = inBase.has(id) || prior.active_in_base === true;
     merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
     if (merged.active_in_base) merged.last_seen_at = now;
     else merged.last_seen_at = merged.last_seen_at || now;

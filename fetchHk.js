@@ -583,7 +583,9 @@ function mergeHkRows(priorRows, fetchedRows, now) {
       base.nsuid_hk,
       pick(merged.nsuid_hk, base.nsuid || base.nsuid_txt || prior.nsuid || prior.nsuid_txt)
     );
-    merged.active_in_base = inBase.has(id);
+    // Legacy HK treated active_in_base as sticky: the append-only base kept
+    // previously-seen games active across runs. Preserve that here.
+    merged.active_in_base = inBase.has(id) || prior.active_in_base === true;
     merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
     merged.last_seen_at = merged.active_in_base ? now : merged.last_seen_at || now;
 

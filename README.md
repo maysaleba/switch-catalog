@@ -81,6 +81,12 @@ To run a single group locally (same groups as the workflow): `node fetchUs.js` f
 
 `mergeCatalog.js` reads region masters (`as` uses the latest fetch snapshot, matching legacy) and applies the same matching rules as `switch-games/merge_enriched.js`: NSUID/product-code keys k1/k2/k3 with platform equality, loose `urlKey` k4, title fallback, edition disambiguation, manual matches, EU-fallback base rows, and active-PH leftover promotion. It writes `output/merged_enriched.json` and `logs/merge_unmatched.log` and archives metadata into `games.sqlite`.
 
+Active membership matches the legacy pipeline per region:
+
+- **US, JP, HK**: `active_in_base` is sticky — once a game has been seen in a region's scrape it stays active on later runs (legacy kept append-only base files for these regions, so previously fetched games never dropped out).
+- **EU**: today's fetch only (legacy `fetch_eu.js` replaced active membership each run).
+- **PH/AS**: today's fetch and `sale_flg === "1"` only (legacy `fetch_ph.js`).
+
 Verify the merge port against the legacy file:
 
 ```powershell
