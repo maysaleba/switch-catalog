@@ -1,0 +1,145 @@
+name: Refresh Switch data
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: switch-data-pages
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      RELEASE_ID: ${{ vars.STATE_RELEASE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --include=dev
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium --with-deps
+
+      - name: Run tests
+        run: npm test
+
+      - name: Restore last successful encrypted state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SWITCH_STATE_KEY: ${{ secrets.SWITCH_STATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_ID"
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --jq '[.[] | select(.state=="uploaded" and (.name | startswith("state-")))] | max_by(.id).id')
+          test -n "$asset"
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/previous.enc"
+          node catalogState.js restore "$RUNNER_TEMP/previous.enc"
+
+      - name: Collect regional catalogs
+        shell: bash
+        run: |
+          set -uo pipefail
+          pids=()
+          run_region() {
+            local script="$1"
+            local log="fetch-${script}.log"
+            node "$script" >"$log" 2>&1 &
+            pids+=("$!:$script:$log")
+          }
+          run_region fetchEu.js
+          run_region fetchPh.js
+          run_region fetchUs.js
+          run_region fetchJp.js
+          run_region fetchHk.js
+
+          failed=0
+          for entry in "${pids[@]}"; do
+            IFS=: read -r pid script log <<< "$entry"
+            if wait "$pid"; then
+              echo "=== $script ok ==="
+            else
+              echo "=== $script failed ==="
+              failed=1
+            fi
+            tail -n 20 "$log" || true
+          done
+          exit "$failed"
+
+      - name: Merge catalogs
+        run: node mergeCatalog.js
+
+      - name: Fetch regional prices
+        run: node getPrices.js all
+
+      - name: Track lowest prices
+        run: node trackLowest.js
+
+      - name: Import reference datasets
+        run: |
+          mkdir -p .switch-catalog/refs
+          curl -fsSL https://raw.githubusercontent.com/maysaleba/switch-games/main/hltb.json -o .switch-catalog/refs/hltb.json
+          curl -fsSL https://raw.githubusercontent.com/maysaleba/switch-games/main/metacritic_switch.csv -o .switch-catalog/refs/metacritic_switch.csv
+          node importReference.js --hltb .switch-catalog/refs/hltb.json --metacritic .switch-catalog/refs/metacritic_switch.csv
+
+      - name: Update Switch popularity
+        env:
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+        run: timeout 120 node popularity.js || echo "::warning::Using recent GA cache"
+
+      - name: Generate and verify public data
+        run: |
+          node buildWebsite.js --output output/switch-data
+          node verifySwitch.js --output output/switch-data
+          mkdir -p _site/switch-data
+          cp output/switch-data/*.json.gz _site/switch-data/
+
+      - name: Back up state and retain seed plus seven recent snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SWITCH_STATE_KEY: ${{ secrets.SWITCH_STATE_KEY }}
+        run: |
+          set -euo pipefail
+          backup="$RUNNER_TEMP/state-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.enc"
+          node catalogState.js save "$backup"
+          node catalogState.js restore "$backup" --folder "$RUNNER_TEMP/check"
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets"
+          id=$(curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$backup" "https://uploads.github.com/$endpoint?name=$(basename "$backup")" | jq -er '.id')
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/check.enc"
+          cmp "$backup" "$RUNNER_TEMP/check.enc"
+          gh api "$endpoint" --jq '[.[] | select(.state=="uploaded" and (.name | test("^state-[0-9]+-[0-9]+[.]enc$")))] | sort_by(.id) | reverse | .[7:][] | .id' > "$RUNNER_TEMP/old"
+          while read -r old; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
+          done < "$RUNNER_TEMP/old"
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  publish:
+    needs: collect
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - uses: actions/deploy-pages@v4
+        id: deploy

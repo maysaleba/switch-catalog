@@ -1,0 +1,525 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const zlib = require("zlib");
+
+const { close } = require("../db");
+const pricesDb = require("../pricesDb");
+const lowestDb = require("../lowestDb");
+const referenceDb = require("../referenceDb");
+const popularityDb = require("../popularityDb");
+const rowBuilder = require("../rowBuilder");
+const getPrices = require("../getPrices");
+const trackLowest = require("../trackLowest");
+const popularity = require("../popularity");
+const buildWebsite = require("../buildWebsite");
+const exportSwitch = require("../exportSwitch");
+const verifySwitch = require("../verifySwitch");
+const { createHltbMatcher } = require("../hltbMatcher");
+
+const NOW = new Date("2026-12-19T00:00:00Z");
+
+function price(overrides = {}) {
+  return {
+    regular: "100",
+    regular_currency: "USD",
+    sale: "50",
+    sale_currency: "USD",
+    sale_start: "2026-12-01T00:00:00Z",
+    sale_end: "2026-12-31T00:00:00Z",
+    ...overrides,
+  };
+}
+
+test("row builder filters active discounts, excluded countries, and applies formatting", () => {
+  const merged = [
+    {
+      title: "Alpha Game",
+      urlKey: "alpha-game-switch",
+      platform: "Nintendo Switch",
+      url: "/us/store/products/alpha-game-switch/",
+      genres: ["Action", "Adventure"],
+      publisher: "Pub",
+      releaseDate: "2025-01-01T00:00:00.000Z",
+      dlcType: "GAME",
+      imageSquare: "https://img/alpha.jpg",
+      nsuid_us: "70010000000001",
+      active_in_base: true,
+    },
+    {
+      title: "Expired Game",
+      urlKey: "expired-game-switch",
+      platform: "Nintendo Switch",
+      active_in_base: true,
+    },
+    {
+      title: "Inactive Game",
+      urlKey: "inactive-game-switch",
+      platform: "Nintendo Switch",
+      active_in_base: false,
+    },
+  ];
+  const priceCache = [
+    {
+      key: "alpha-game-switch",
+      prices: {
+        US: price({ regular: "100", sale: "25" }),
+        CA: price({ regular: "120", sale_currency: "CAD" }),
+        CO: price({ currency: "COP" }),
+      },
+    },
+    {
+      key: "expired-game-switch",
+      prices: { US: price({ sale_end: "2026-01-01T00:00:00Z" }) },
+    },
+    {
+      key: "inactive-game-switch",
+      prices: { US: price() },
+    },
+  ];
+  const matchHltb = createHltbMatcher([
+    { game_id: 7, game_name: "Alpha Game", comp_main: 7200, comp_plus: 10800, comp_100: 18000 },
+  ]);
+  const replacements = new Map();
+  const metaMap = rowBuilder.buildMetacriticMap(
+    [{ slug: "alpha-game", critic_score: "85" }],
+    replacements
+  );
+
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb,
+    metaMap,
+    replacements,
+    popularityBySlug: { "alpha-game-switch": 12 },
+    now: NOW,
+  });
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.Slug, "alpha-game-switch");
+  assert.equal(row.Title, "Alpha Game");
+  assert.equal(row.SalePrice, "25");
+  assert.equal(row.CanadaPrice, "50");
+  assert.equal(row.ColombiaPrice, ""); // ignored country removed
+  assert.equal(row.PercentOff, "75%");
+  assert.equal(row.Price, "100");
+  assert.equal(row.Currency, "USD");
+  assert.equal(row.SaleEnds, "2026-12-31");
+  assert.equal(row.SaleStarted, "2026-12-01");
+  assert.equal(row.MainStory, 2);
+  assert.equal(row.MainExtra, 3);
+  assert.equal(row.Completionist, 5);
+  assert.equal(row.LowestPrice, "/game/7");
+  assert.equal(row.SCORE, "85");
+  assert.equal(
+    row.OpenCriticURL,
+    "https://www.metacritic.com/game/alpha-game/critic-reviews/?platform=nintendo-switch"
+  );
+  assert.equal(row.Popularity, "12");
+  assert.equal(row.URL, "https://www.nintendo.com/us/store/products/alpha-game-switch/");
+  assert.ok(row.Image.startsWith("https://images.weserv.nl/?url="));
+  assert.equal(row.genre, "Action, Adventure");
+  assert.equal(row.ESRBRating, "GAME");
+  assert.equal(row.NumberofPlayers, "https://shope.ee/5ALD8alAHo");
+  assert.equal(row.OpenCriticURL.includes("alpha-game"), true);
+});
+
+test("row builder formats SaleEnds and SaleStarted in UTC", () => {
+  const merged = [
+    {
+      title: "Late UTC Game",
+      urlKey: "late-utc-switch",
+      platform: "Nintendo Switch",
+      active_in_base: true,
+    },
+  ];
+  const priceCache = [
+    {
+      key: "late-utc-switch",
+      prices: {
+        US: price({
+          regular: "100",
+          sale: "50",
+          sale_start: "2026-12-01T22:59:59Z",
+          sale_end: "2027-01-06T22:59:59Z",
+        }),
+      },
+    },
+  ];
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb: createHltbMatcher([]),
+    metaMap: new Map(),
+    replacements: new Map(),
+    now: NOW,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].SaleEnds, "2027-01-06");
+  assert.equal(rows[0].SaleStarted, "2026-12-01");
+});
+
+test("row builder picks image order based on NSUID prefix and regular fallback", () => {
+  const euFirst = rowBuilder.buildImageUrl({
+    nsuid_us: "70010000000001",
+    imageSquare_eu: "https://eu.jpg",
+    imageSquare: "https://us.jpg",
+  });
+  assert.ok(euFirst.includes(encodeURIComponent("https://eu.jpg")));
+  const usFirst = rowBuilder.buildImageUrl({
+    nsuid_us: "70010000000001",
+    imageSquare_eu: "",
+    imageSquare: "https://us.jpg",
+  });
+  assert.ok(usFirst.includes(encodeURIComponent("https://us.jpg")));
+  const altPrefix = rowBuilder.buildImageUrl({
+    nsuid_us: "70090000000001",
+    imageSquare_eu: "https://eu.jpg",
+    imageSquare: "https://us.jpg",
+  });
+  assert.ok(altPrefix.includes(encodeURIComponent("https://us.jpg")));
+  assert.deepEqual(
+    rowBuilder.pickRegular({ JP: { regular: "500", regular_currency: "JPY" } }),
+    { code: "JP", currency: "JPY", value: "500" }
+  );
+});
+
+test("row builder applies slug replacement and -s rule for metacritic matching", () => {
+  const replacements = new Map([["old-slug-switch", "new-slug-switch"]]);
+  const metaMap = rowBuilder.buildMetacriticMap(
+    [{ slug: "new-slug", critic_score: "77" }],
+    replacements
+  );
+  const merged = [
+    {
+      title: "Replaced",
+      urlKey: "old-slug-switch",
+      platform: "Nintendo Switch",
+      active_in_base: true,
+    },
+  ];
+  const rows = rowBuilder.buildRows(
+    merged,
+    [{ key: "old-slug-switch", prices: { US: price() } }],
+    { matchHltb: createHltbMatcher([]), metaMap, replacements, now: NOW }
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].Slug, "old-slug-switch");
+  assert.equal(rows[0].SCORE, "77");
+});
+
+test("getPrices pure helpers reuse active sales and batch by region group", () => {
+  const now = NOW.getTime();
+  assert.equal(getPrices.saleStillActive({ prices: { US: price() } }, "US", now), true);
+  assert.equal(
+    getPrices.saleStillActive({ prices: { US: price({ sale_end: "2026-01-01T00:00:00Z" }) } }, "US", now),
+    false
+  );
+  const merged = getPrices.mergePriceMaps(
+    { US: price({ sale: "50" }) },
+    { US: price({ sale: "40" }), JP: price({ sale_currency: "JPY" }) },
+    now
+  );
+  assert.equal(merged.US.sale, "40");
+  assert.ok(merged.JP);
+
+  const entries = [
+    {
+      key: "a-switch",
+      urlKey: "a-switch",
+      active_in_base: true,
+      nsuid_us: "1",
+      nsuid_eu: "2",
+      nsuid_as: "3",
+      nsuid_jp: "D4",
+      nsuid_kr: "5",
+      nsuid_hk: "6",
+      supportLanguage_jp: "en",
+      supportLanguage_hk: "ja",
+      prices: { US: price({ sale_end: "2026-12-31T00:00:00Z" }) },
+    },
+    {
+      key: "inactive-switch",
+      active_in_base: false,
+      nsuid_us: "9",
+      prices: {},
+    },
+  ];
+  const { countryToIds, countryToIdToIndexes } = getPrices.buildCountryBatches(entries, {
+    groupArg: "all",
+    now,
+  });
+  assert.deepEqual(countryToIds.US ?? [], []); // known active sale skipped
+  assert.deepEqual(countryToIds.MX, ["1"]);
+  assert.deepEqual(countryToIds.JP, ["D4"]);
+  assert.deepEqual(countryToIds.HK ?? [], []); // no English -> skipped
+  assert.deepEqual(countryToIdToIndexes.MX["1"], [0]);
+  assert.deepEqual(countryToIds.PH, ["3"]);
+
+  const usOnly = getPrices.buildCountryBatches(entries, { groupArg: "us", now });
+  assert.deepEqual(Object.keys(usOnly.countryToIds).sort(), ["AR", "BR", "CA", "MX"]);
+
+  const apiRow = {
+    title_id: "1",
+    regular_price: { raw_value: "10", currency: "USD" },
+    discount_price: {
+      raw_value: "5",
+      currency: "USD",
+      start_datetime: "2026-12-01T00:00:00Z",
+      end_datetime: "2026-12-31T00:00:00Z",
+    },
+  };
+  assert.deepEqual(getPrices.formatPriceRow(apiRow), {
+    regular: "10",
+    regular_currency: "USD",
+    sale: "5",
+    sale_currency: "USD",
+    sale_start: "2026-12-01T00:00:00Z",
+    sale_end: "2026-12-31T00:00:00Z",
+  });
+  const applied = getPrices.mergeBack(entries, "MX", [apiRow], { MX: { "1": [0] } });
+  assert.equal(applied, 1);
+  assert.equal(entries[0].prices.MX.sale, "5");
+
+  const cache = getPrices.toPriceCache(entries);
+  assert.equal(cache.length, 1);
+  assert.equal(cache[0].key, "a-switch");
+});
+
+test("getPrices run writes cache and offers using an injected fetcher", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "switch-catalog-prices-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "state");
+  const entriesPath = path.join(root, "merged.json");
+  fs.writeFileSync(
+    entriesPath,
+    JSON.stringify([
+      {
+        title: "Game",
+        urlKey: "game-switch",
+        active_in_base: true,
+        nsuid_us: "70010000000001",
+        prices: {},
+      },
+    ])
+  );
+  const calls = [];
+  const result = await getPrices.run({
+    folder,
+    groupArg: "us",
+    entriesPath,
+    now: NOW.getTime(),
+    observedAt: NOW.toISOString(),
+    fetchCountry: async (country, ids) => {
+      calls.push({ country, ids });
+      return {
+        country,
+        prices: ids.map((id) => ({
+          title_id: id,
+          regular_price: { raw_value: "10", currency: "USD" },
+          discount_price: {
+            raw_value: "5",
+            currency: "USD",
+            start_datetime: "2026-12-01T00:00:00Z",
+            end_datetime: "2026-12-31T00:00:00Z",
+          },
+        })),
+      };
+    },
+  });
+  assert.deepEqual(
+    calls.map((c) => c.country).sort(),
+    ["AR", "BR", "CA", "MX", "US"]
+  );
+  assert.equal(result.cacheEntries, 1);
+  assert.ok(result.offers >= 5);
+  const db = pricesDb.openPrices(folder);
+  try {
+    assert.equal(pricesDb.loadPrices(db)[0].prices.US.sale, "5");
+    assert.ok(pricesDb.countOffers(db) >= 5);
+  } finally {
+    close(db);
+  }
+});
+
+test("trackLowest computes new low, match, not low, and excluded country rules", () => {
+  const rates = {
+    php: 58,
+    usd: 1,
+    ars: 1000,
+    jpy: 150,
+    aud: 1.5,
+    cop: 4000,
+  };
+  const entries = [
+    {
+      key: "game-switch",
+      prices: {
+        US: price({ regular: "100", sale: "30" }),
+        JP: price({ regular: "5000", sale: "4000", sale_currency: "JPY", regular_currency: "JPY" }),
+        CO: price({ regular: "100000", sale: "50000", sale_currency: "COP", regular_currency: "COP" }),
+      },
+    },
+  ];
+  const existing = {
+    "game-switch": {
+      US: { price: 40, currency: "USD", date: "2026-01-01" },
+      JP: { price: 4000, currency: "JPY", date: "2026-01-01" },
+      CO: { price: 60000, currency: "COP", date: "2026-01-01" },
+    },
+  };
+  const { lowest, statusFeed, stats } = trackLowest.computeLowest({
+    entries,
+    lowest: existing,
+    rates,
+    now: NOW.getTime(),
+    today: "2026-12-19",
+  });
+  assert.equal(lowest["game-switch"].US.currentSale.status, "not_low");
+  assert.equal(lowest["game-switch"].JP.currentSale.status, "matches_low");
+  assert.equal(lowest["game-switch"].CO.currentSale.status, "not_low"); // excluded never new_low
+  assert.equal(lowest["game-switch"].CO.price, 50000);
+  assert.equal(statusFeed["game-switch"].US, "not_low");
+  assert.equal(stats.aboveLow, 2);
+  assert.equal(stats.matched, 1);
+
+  // A cheaper US sale becomes new_low.
+  const cheaper = trackLowest.computeLowest({
+    entries: [{ key: "game-switch", prices: { US: price({ regular: "100", sale: "20" }) } }],
+    lowest: existing,
+    rates,
+    now: NOW.getTime(),
+    today: "2026-12-20",
+  });
+  assert.equal(cheaper.lowest["game-switch"].US.currentSale.status, "new_low");
+  assert.equal(cheaper.stats.lowered, 1);
+
+  // Stale currentSale on unobserved countries is cleared.
+  const stale = structuredClone(lowest);
+  stale["game-switch"].JP.currentSale = { ...stale["game-switch"].JP.currentSale };
+  const refreshed = trackLowest.computeLowest({
+    entries: [{ key: "game-switch", prices: { US: price() } }],
+    lowest: stale,
+    rates,
+    now: NOW.getTime(),
+    today: "2026-12-20",
+  });
+  assert.equal(refreshed.lowest["game-switch"].JP.currentSale, undefined);
+});
+
+test("popularity helpers extract slug per page URL", () => {
+  assert.equal(popularity.extractSlug("https://maysaleba.github.io/switch/alpha-game-switch/"), "alpha-game-switch");
+  const map = popularity.slugViewsFromResponse({
+    rows: [
+      { dimensionValues: [{ value: "https://site/games/a-switch" }], metricValues: [{ value: "12" }] },
+      { dimensionValues: [{ value: "https://site/games/b-switch" }], metricValues: [{ value: "3" }] },
+    ],
+  });
+  assert.equal(map.get("a-switch"), "12");
+  assert.equal(map.get("b-switch"), "3");
+});
+
+test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "switch-catalog-build-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "state");
+  const entriesPath = path.join(root, "merged_enriched.json");
+  const dataDir = path.join(root, "switch-data");
+
+  fs.writeFileSync(
+    entriesPath,
+    JSON.stringify([
+      {
+        title: "Alpha Game",
+        urlKey: "alpha-game-switch",
+        platform: "Nintendo Switch",
+        url: "/alpha-game",
+        genres: ["Action"],
+        publisher: "Pub",
+        releaseDate: "2025-01-01T00:00:00.000Z",
+        imageSquare: "https://img/a.jpg",
+        nsuid_us: "70010000000001",
+        active_in_base: true,
+      },
+      {
+        title: "Beta Game",
+        urlKey: "beta-game-switch",
+        platform: "Nintendo Switch",
+        url: "/beta-game",
+        genres: ["Puzzle"],
+        publisher: "Pub",
+        releaseDate: "2025-02-01T00:00:00.000Z",
+        imageSquare: "https://img/b.jpg",
+        nsuid_us: "70010000000002",
+        active_in_base: true,
+      },
+    ])
+  );
+
+  let conn = pricesDb.openPrices(folder);
+  pricesDb.replacePrices(
+    conn,
+    [
+      { key: "alpha-game-switch", prices: { US: price(), PH: price({ sale: "100", sale_currency: "PHP", regular_currency: "PHP" }) } },
+      { key: "beta-game-switch", prices: { US: price() } },
+    ],
+    NOW.toISOString()
+  );
+  close(conn);
+
+  conn = lowestDb.openLowest(folder);
+  lowestDb.saveLowest(conn, {
+    "alpha-game-switch": {
+      US: {
+        price: 50,
+        currency: "USD",
+        date: "2026-12-01",
+        currentSale: {
+          price: 50,
+          currency: "USD",
+          status: "matches_low",
+          statusRule: "global_php_v5",
+          historicPrice: 50,
+          saleStart: "2026-12-01T00:00:00Z",
+          saleEnd: "2026-12-31T00:00:00Z",
+        },
+      },
+    },
+  });
+  close(conn);
+
+  conn = referenceDb.openHltb(folder);
+  referenceDb.replaceHltb(conn, [
+    { game_id: 7, game_name: "Alpha Game", comp_main: 7200, comp_plus: 0, comp_100: 0 },
+  ]);
+  close(conn);
+
+  conn = referenceDb.openMetacritic(folder);
+  referenceDb.replaceMetacritic(conn, [{ id: "1", title: "Alpha", slug: "alpha-game", critic_score: "80" }]);
+  close(conn);
+
+  conn = popularityDb.openPopularity(folder);
+  popularityDb.savePopularity(conn, { "alpha-game-switch": 9 }, Math.floor(NOW.getTime() / 1000));
+  close(conn);
+
+  const built = buildWebsite.build({ folder, entriesPath, now: NOW });
+  assert.equal(built.count, 2);
+  const exported = exportSwitch.exportData(built.output, dataDir);
+  assert.equal(exported.count, 2);
+  const verified = verifySwitch.verify({ folder, dataDir });
+  assert.deepEqual(verified.failures, []);
+
+  const catalog = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "catalog.json.gz"))).toString("utf8")
+  );
+  const alpha = catalog.find((row) => row.Slug === "alpha-game-switch");
+  assert.equal(alpha.SalePrice, "50");
+  assert.equal(alpha.MainStory, 2);
+  assert.equal(alpha.SCORE, "80");
+  assert.equal(alpha.Popularity, "9");
+  const status = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
+  );
+  assert.equal(status["alpha-game-switch"].US, "matches_low");
+});

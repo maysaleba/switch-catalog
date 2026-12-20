@@ -1,0 +1,203 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const { close } = require("../db");
+const catalogDb = require("../catalogDb");
+const gamesDb = require("../gamesDb");
+const merge = require("../mergeCatalog");
+
+function baseUs(overrides = {}) {
+  return {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_us: "70010000000001",
+    productCode_us: "HACPAAAAA",
+    active_in_base: true,
+    ...overrides,
+  };
+}
+
+test("merge matches regions by loose urlKey and applies active OR-in", () => {
+  const usRow = baseUs({ active_in_base: false });
+  const jpRow = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_jp: "D70010000000002",
+    productCode_jp: "HACPBBBBB",
+    supportLanguage: "en",
+    active_in_base: true,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [usRow],
+    jp: [jpRow],
+    hk: [],
+    eu: [],
+    as: [],
+  });
+  assert.equal(games.length, 1);
+  const merged = games[0];
+  assert.equal(merged.nsuid_us, "70010000000001");
+  assert.equal(merged.nsuid_jp, "70010000000002"); // D prefix stripped for JP
+  assert.equal(merged.productCode_jp, "HACPBBBBB");
+  assert.equal(merged.supportLanguage_jp, "en");
+  assert.equal(merged.active_in_base, true);
+  assert.equal(summary.ruleCounts.jp.k4, 1);
+  assert.equal(summary.activeRaiseCounts.jp, 1);
+});
+
+test("merge matches by product code with edition disambiguation", () => {
+  const usRow = baseUs({
+    title: "Game Deluxe Edition",
+    urlKey: "game-deluxe-switch",
+    nsuid_us: "70010000000010",
+    productCode_us: "HACPZZZZZ",
+  });
+  const jpRows = [
+    {
+      title: "Game Standard Edition",
+      urlKey: "game-standard-switch",
+      platform: "Nintendo Switch",
+      nsuid_jp: "D70010000000011",
+      productCode_jp: "HACPZZZ01",
+      active_in_base: true,
+    },
+    {
+      title: "Game Deluxe Edition",
+      urlKey: "other-slug-switch",
+      platform: "Nintendo Switch",
+      nsuid_jp: "D70010000000012",
+      productCode_jp: "HACPZZZ02",
+      active_in_base: true,
+    },
+  ];
+  const { games } = merge.mergeCatalogs({ us: [usRow], jp: jpRows, hk: [], eu: [], as: [] });
+  assert.equal(games.length, 1);
+  assert.equal(games[0].nsuid_jp, "70010000000012");
+});
+
+test("merge uses title fallback when url keys differ", () => {
+  const usRow = baseUs({
+    urlKey: "completely-different-us-slug",
+    nsuid_us: "70010000000020",
+    productCode_us: "",
+  });
+  const euRow = {
+    title: "Alpha Game",
+    urlKey: "another-eu-slug",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000021",
+    active_in_base: true,
+  };
+  const { games } = merge.mergeCatalogs({ us: [usRow], jp: [], hk: [], eu: [euRow], as: [] });
+  assert.equal(games[0].nsuid_eu, "70010000000021");
+});
+
+test("merge appends EU fallback base rows and matches leftovers into them", () => {
+  const euRow = {
+    title: "Euro Only",
+    urlKey: "euro-only-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000300",
+    productCode_eu: "HACPDDDDD",
+    active_in_base: true,
+  };
+  const jpRow = {
+    title: "Euro Only",
+    urlKey: "euro-only-switch",
+    platform: "Nintendo Switch",
+    nsuid_jp: "D70010000000301",
+    productCode_jp: "HACPDDDD1",
+    active_in_base: true,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [baseUs()],
+    jp: [jpRow],
+    hk: [],
+    eu: [euRow],
+    as: [],
+  });
+  assert.equal(games.length, 2);
+  assert.equal(summary.euBaseAppended, 1);
+  const euro = games.find((row) => row.nsuid_eu === "70010000000300");
+  assert.equal(euro.nsuid_jp, "70010000000301");
+  assert.equal(euro.active_in_base, true);
+});
+
+test("merge promotes active PH leftovers with Philippines aliases and skips inactive ones", () => {
+  const active = {
+    title: "PH Only",
+    urlKey: "ph-only-switch",
+    platform: "Nintendo Switch",
+    nsuid_as: "70010000000999",
+    productCode_as: "HACPZ9999",
+    ph_on_sale: true,
+    active_in_base: true,
+  };
+  const inactive = {
+    title: "PH Inactive",
+    urlKey: "ph-inactive-switch",
+    platform: "Nintendo Switch",
+    nsuid_as: "70010000000998",
+    ph_on_sale: false,
+    active_in_base: false,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [baseUs()],
+    jp: [],
+    hk: [],
+    eu: [],
+    as: [active, inactive],
+  });
+  assert.equal(games.length, 2);
+  const promoted = games.find((row) => row.nsuid_as === "70010000000999");
+  assert.equal(promoted.nsuid_ph, "70010000000999");
+  assert.equal(promoted.productCode_ph, "HACPZ9999");
+  assert.equal(games.find((row) => row.nsuid_as === "70010000000998"), undefined);
+  assert.equal(summary.leftovers.asActive, 1);
+});
+
+test("merge run persists output, log, and games archive", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "switch-catalog-merge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "state");
+  const outputDir = path.join(root, "output");
+  const logDir = path.join(root, "logs");
+  const started = "2026-01-01T00:00:00.000Z";
+
+  const db = catalogDb.openCatalog(folder);
+  catalogDb.saveRegionSnapshot(db, "us", [baseUs()], {
+    started,
+    currentNsuids: new Set(["70010000000001"]),
+  });
+  catalogDb.saveRegionSnapshot(db, "as", [
+    {
+      title: "PH Only",
+      urlKey: "ph-only-switch",
+      platform: "Nintendo Switch",
+      nsuid_as: "70010000000999",
+      ph_on_sale: true,
+      active_in_base: true,
+    },
+  ], { started, currentNsuids: new Set(["70010000000999"]) });
+  close(db);
+
+  const result = merge.run({ folder, outputDir, logDir, started });
+  assert.equal(result.games.length, 2);
+  assert.ok(fs.existsSync(path.join(outputDir, "merged_enriched.json")));
+  assert.ok(fs.existsSync(path.join(logDir, "merge_unmatched.log")));
+
+  const gamesDbConn = gamesDb.openGames(folder);
+  try {
+    assert.equal(gamesDb.countGames(gamesDbConn).total, 2);
+    assert.equal(gamesDb.getGame(gamesDbConn, "ph-only-switch").in_latest_run, true);
+  } finally {
+    close(gamesDbConn);
+  }
+});

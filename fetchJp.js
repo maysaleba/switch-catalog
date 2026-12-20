@@ -1,0 +1,598 @@
+#!/usr/bin/env node
+/**
+ * JP eShop scraper + product-code enrichment writing to catalog.sqlite.
+ * Combines switch-games/fetch_jp.js and fetchProductCodesJP.js.
+ *
+ * Playwright is used only to capture a fresh Authorization bearer (listing
+ * fetch) and to read per-item product pages (enrichment).
+ */
+
+const fs = require("fs");
+const path = require("path");
+const cheerio = require("cheerio");
+const { chromium } = require("playwright");
+const { ROOT, close } = require("./db");
+const catalogDb = require("./catalogDb");
+const {
+  sleep,
+  isNonEmpty,
+  pick,
+  pool,
+  parseArgs,
+} = require("./scrapeUtils");
+
+const CONCURRENCY_DEFAULT = 4;
+const REQUEST_DELAY_MS = 200;
+const RETRIES = 3;
+const NAV_TIMEOUT_MS = 30000;
+const WAIT_AFTER_LOAD_MS = 1500;
+const DELAY_MS_BETWEEN_BATCHES = 500;
+const AUTH_CAPTURE_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 45000;
+const MAX_AUTH_REFRESH_RETRIES = 1;
+const LISTING_SRULE = "most-popular";
+const LISTING_PAGE_URL =
+  "https://store-jp.nintendo.com/list/software?softType=TITLE&isSale=true&srule=most-popular&page=1";
+const API_URL_BASE =
+  "https://store-jp.nintendo.com/mobify/proxy/api/custom/search/v1/organizations/f_ecom_bfgj_prd/search";
+
+// ======================= Pure helpers =======================
+function imageKeyFromUrl(url) {
+  try {
+    return new URL(url).pathname.replace(/^\/+/, "");
+  } catch {
+    return "";
+  }
+}
+
+function dedupeByIdOrFallback(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const key = item.nsuid_jp || `${item.title}|${item.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function mapApiProduct(product) {
+  const nsuid = product?.variationMasterId || (product?.id ? `D${String(product.id)}` : "");
+  const imageSquare = product?.imageUrl?.squareHeroBanner || "";
+  const tags = Array.isArray(product?.displayTags)
+    ? product.displayTags.map((t) => t?.displayName).filter(Boolean)
+    : [];
+  let platform = "Nintendo Switch";
+  if (product?.productClassCode === "BEE") platform = "Nintendo Switch 2";
+
+  return {
+    title: product?.name || "",
+    nsuid_jp: nsuid,
+    url: nsuid ? `/products/${nsuid}/` : product?.url || "",
+    urlKey: "",
+    platform,
+    genres: tags,
+    releaseDate: product?.releaseDate || null,
+    imageSquare,
+    imageKey: imageKeyFromUrl(imageSquare),
+    publisher: product?.manufacturerName || "",
+    dlcType: product?.softType && product.softType !== "TITLE" ? product.softType : "",
+    playerCount: "",
+    productCode_jp: null,
+  };
+}
+
+function buildApiUrl(pageNum) {
+  const url = new URL(API_URL_BASE);
+  url.searchParams.set("c_cgid", "software");
+  url.searchParams.set("c_prefn1", "isSale");
+  url.searchParams.set("c_prefv1", "true");
+  url.searchParams.set("c_softType", "TITLE");
+  url.searchParams.set("c_srule", LISTING_SRULE);
+  url.searchParams.set("c_page", String(pageNum - 1));
+  url.searchParams.set("siteId", "MNS");
+  return url.toString();
+}
+
+function extractPageMeta(data, requestedPageNum) {
+  const apiPageNumber = Number(data?.productSearch?.pageNumber);
+  const currentPage = Number(data?.pagingInfo?.currentPage);
+  const maxPageApi = Number(data?.pagingInfo?.maxPage);
+  const totalCount = Number(data?.pagingInfo?.totalCount);
+  return {
+    apiPageNumber: Number.isFinite(apiPageNumber) ? apiPageNumber : requestedPageNum - 1,
+    currentPage: Number.isFinite(currentPage) ? currentPage : requestedPageNum,
+    maxPageApi: Number.isFinite(maxPageApi) ? maxPageApi : null,
+    lastPageNum: Number.isFinite(maxPageApi) ? maxPageApi + 1 : null,
+    totalCount: Number.isFinite(totalCount) ? totalCount : null,
+  };
+}
+
+function hasEnglishSupport(product) {
+  const langs = product?.c_original_specification?.supportLanguages || [];
+  const norm = new Set(langs.map((x) => String(x).trim()));
+  return norm.has("en") || norm.has("en_US");
+}
+
+function dfsFindGroupCodeAndProduct(node) {
+  if (node == null || typeof node !== "object") return { code: null, productNode: null };
+  if (Array.isArray(node)) {
+    for (const value of node) {
+      const hit = dfsFindGroupCodeAndProduct(value);
+      if (hit.code) return hit;
+    }
+    return { code: null, productNode: null };
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "c_groupCode" && typeof value === "string" && value.trim()) {
+      return { code: value.trim(), productNode: node };
+    }
+  }
+  for (const value of Object.values(node)) {
+    const hit = dfsFindGroupCodeAndProduct(value);
+    if (hit.code) return hit;
+  }
+  return { code: null, productNode: null };
+}
+
+function dfsFindLabelPlatform(node) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const value of node) {
+      const found = dfsFindLabelPlatform(value);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof node.c_labelPlatform === "string" && node.c_labelPlatform.trim()) {
+    return node.c_labelPlatform.trim();
+  }
+  for (const value of Object.values(node)) {
+    const found = dfsFindLabelPlatform(value);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractJPFromHtml(html) {
+  const $ = cheerio.load(html);
+  const candidates = [];
+  $('script[type="application/json"], script[id], script').each((_, el) => {
+    const text = ($(el).contents().text() || "").trim();
+    if (!text) return;
+    try {
+      const looksJson =
+        (text.startsWith("{") && text.endsWith("}")) ||
+        (text.startsWith("[") && text.endsWith("]"));
+      if (looksJson) candidates.push(JSON.parse(text));
+    } catch {
+      // Not standalone JSON.
+    }
+  });
+
+  let productCode = null;
+  let english = false;
+  let platformFromLabel = "";
+  for (const json of candidates) {
+    const { code, productNode } = dfsFindGroupCodeAndProduct(json);
+    if (code && !productCode) {
+      productCode = code.replace(/_/g, "").toUpperCase();
+      english = hasEnglishSupport(productNode);
+    }
+    if (!platformFromLabel) {
+      const label = dfsFindLabelPlatform(json);
+      if (label === "BEE") platformFromLabel = "Nintendo Switch 2";
+      else if (label === "HAC") platformFromLabel = "Nintendo Switch";
+    }
+    if (productCode && platformFromLabel) break;
+  }
+
+  if (!productCode) {
+    const match = html.match(/"c_groupCode"\s*:\s*"([A-Za-z0-9_\-]+)"/);
+    if (match && match[1]) productCode = match[1].replace(/_/g, "").toUpperCase();
+  }
+
+  return { productCode: productCode || null, english: !!english, platform: platformFromLabel };
+}
+
+function buildItemUrl(nsuid) {
+  return `https://store-jp.nintendo.com/item/software/${nsuid}`;
+}
+
+// ======================= Browser helpers =======================
+async function createBrowser() {
+  return chromium.launch({ headless: true });
+}
+
+async function createContext(browser) {
+  const context = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    locale: "ja-JP",
+    extraHTTPHeaders: {
+      "Accept-Language": "ja,en;q=0.9",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+      Referer: "https://store-jp.nintendo.com/",
+    },
+  });
+  await context.route("**/*", async (route) => {
+    const type = route.request().resourceType();
+    if (type === "image" || type === "media" || type === "font") return route.abort();
+    return route.continue();
+  });
+  return context;
+}
+
+async function safeGetWithPage(context, url, retries = RETRIES) {
+  for (let attempt = 0; attempt < retries; attempt++) {
+    const page = await context.newPage();
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForTimeout(WAIT_AFTER_LOAD_MS);
+      const html = await page.content();
+      await page.close();
+      return html;
+    } catch (error) {
+      await page.close().catch(() => {});
+      if (attempt === retries - 1) throw error;
+      const jitter = 400 + Math.floor(Math.random() * 600);
+      console.warn(
+        `⚠️ GET failed (${attempt + 1}/${retries}) for ${url}: ${error.message}. Backing off…`
+      );
+      await sleep(800 + attempt * 800 + jitter);
+    }
+  }
+}
+
+// ======================= Listing fetch =======================
+async function getFreshAuthorization(browser) {
+  const page = await browser.newPage({
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    locale: "ja-JP",
+    extraHTTPHeaders: { "Accept-Language": "ja,en;q=0.9" },
+  });
+  try {
+    const authPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error("Timed out while waiting to capture Authorization header"));
+      }, AUTH_CAPTURE_TIMEOUT_MS);
+      page.on("request", (req) => {
+        try {
+          const url = req.url();
+          if (
+            req.method() === "GET" &&
+            url.includes("/mobify/proxy/api/custom/search/v1/organizations/f_ecom_bfgj_prd/search")
+          ) {
+            const auth = req.headers()["authorization"];
+            if (auth && /^Bearer\s+/i.test(auth)) {
+              clearTimeout(timer);
+              resolve(auth);
+            }
+          }
+        } catch {
+          // Ignore header inspection errors.
+        }
+      });
+    });
+    await page.goto(LISTING_PAGE_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+    const authorization = await authPromise;
+    console.log("[auth] captured fresh Authorization header");
+    return authorization;
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchListingPage(pageNum, authorization) {
+  const res = await fetchJsonWithTimeout(buildApiUrl(pageNum), {
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      "accept-language": "ja,en;q=0.9",
+      "user-agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+      authorization,
+    },
+  });
+  if (res.status === 401 || res.status === 403) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`AUTH_EXPIRED ${res.status} ${body.slice(0, 200)}`);
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status} ${body.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  const raw = Array.isArray(data?.resultProducts) ? data.resultProducts : [];
+  const mapped = dedupeByIdOrFallback(raw.map(mapApiProduct));
+  return { items: mapped, meta: extractPageMeta(data, pageNum) };
+}
+
+async function fetchListingPageWithAutoRefresh(pageNum, browser, authState) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fetchListingPage(pageNum, authState.authorization);
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (message.includes("AUTH_EXPIRED") && attempt < MAX_AUTH_REFRESH_RETRIES) {
+        attempt++;
+        console.warn(`[auth] token expired on page ${pageNum}, refreshing...`);
+        authState.authorization = await getFreshAuthorization(browser);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+async function fetchJpSaleItems({ concurrency = 2 } = {}) {
+  const scraped = [];
+  const seenBatch = new Set();
+  let pageNum = 1;
+  let keepGoing = true;
+  let discoveredLastPageNum = null;
+  const browser = await createBrowser();
+  const authState = { authorization: null };
+  try {
+    authState.authorization = await getFreshAuthorization(browser);
+    while (keepGoing) {
+      const tasks = [];
+      const batchEnd = discoveredLastPageNum
+        ? Math.min(pageNum + concurrency - 1, discoveredLastPageNum)
+        : pageNum + concurrency - 1;
+      for (let pn = pageNum; pn <= batchEnd; pn++) {
+        tasks.push(
+          fetchListingPageWithAutoRefresh(pn, browser, authState)
+            .then((result) => ({ pn, ...result }))
+            .catch((error) => {
+              console.warn(`[warn] page ${pn} failed: ${error?.message || error}`);
+              return {
+                pn,
+                items: [],
+                meta: {
+                  apiPageNumber: pn - 1,
+                  currentPage: pn,
+                  maxPageApi: discoveredLastPageNum ? discoveredLastPageNum - 1 : null,
+                  lastPageNum: discoveredLastPageNum,
+                  totalCount: null,
+                },
+              };
+            })
+        );
+      }
+      const results = await Promise.all(tasks);
+      let sawEmpty = false;
+      for (const { pn, items, meta } of results) {
+        if (
+          meta?.lastPageNum &&
+          (!discoveredLastPageNum || meta.lastPageNum > discoveredLastPageNum)
+        ) {
+          discoveredLastPageNum = meta.lastPageNum;
+        }
+        if (items.length === 0) sawEmpty = true;
+        const filtered = items.filter((game) => {
+          const key = game.nsuid_jp || `${game.title}|${game.url}`;
+          if (seenBatch.has(key)) return false;
+          seenBatch.add(key);
+          return true;
+        });
+        scraped.push(...filtered);
+        console.log(`page ${pn}: +${filtered.length} new (seen this run: ${seenBatch.size})`);
+      }
+      pageNum = batchEnd + 1;
+      if (discoveredLastPageNum && pageNum > discoveredLastPageNum) keepGoing = false;
+      if (!discoveredLastPageNum && sawEmpty) keepGoing = false;
+      if (keepGoing && DELAY_MS_BETWEEN_BATCHES > 0) await sleep(DELAY_MS_BETWEEN_BATCHES);
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
+  return { items: scraped, lastPage: discoveredLastPageNum };
+}
+
+// ======================= Merge + enrichment =======================
+function mergeJpRows(priorRows, fetchedRows, now) {
+  const inBase = new Map();
+  for (const row of fetchedRows) {
+    const nsuid = String(row?.nsuid_jp || row?.nsuid || "");
+    if (nsuid) inBase.set(nsuid, row);
+  }
+  const existingById = new Map();
+  for (const row of priorRows) {
+    const nsuid = row?.nsuid_jp ? String(row.nsuid_jp) : row?.nsuid ? String(row.nsuid) : null;
+    if (nsuid) existingById.set(nsuid, row);
+  }
+
+  const unionIds = new Set([...inBase.keys(), ...existingById.keys()]);
+  const working = [];
+  for (const id of unionIds) {
+    const base = inBase.get(id) || {};
+    const prior = existingById.get(id) || {};
+    const merged = { ...prior };
+
+    if (isNonEmpty(base.title)) merged.title = base.title;
+    if (isNonEmpty(base.url)) merged.url = base.url;
+    if (isNonEmpty(base.urlKey)) merged.urlKey = base.urlKey;
+    merged.platform = pick(base.platform, merged.platform);
+    merged.genres =
+      Array.isArray(base.genres) && base.genres.length
+        ? base.genres
+        : Array.isArray(merged.genres)
+          ? merged.genres
+          : [];
+    merged.releaseDate = pick(base.releaseDate, merged.releaseDate);
+    merged.imageSquare = pick(base.imageSquare, merged.imageSquare);
+    merged.imageKey = pick(base.imageKey, merged.imageKey);
+    merged.publisher = pick(base.publisher, merged.publisher);
+    merged.dlcType = pick(base.dlcType, merged.dlcType);
+    merged.playerCount = pick(base.playerCount, merged.playerCount);
+    merged.nsuid_jp = pick(base.nsuid_jp, merged.nsuid_jp) || pick(base.nsuid, merged.nsuid);
+    merged.productCode_jp = pick(base.productCode_jp, merged.productCode_jp);
+    if (isNonEmpty(base.supportLanguage) && !merged.supportLanguage) {
+      merged.supportLanguage = base.supportLanguage;
+    }
+    merged.active_in_base = inBase.has(id);
+    merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
+    if (merged.active_in_base) merged.last_seen_at = now;
+    else merged.last_seen_at = merged.last_seen_at || now;
+    working.push(merged);
+  }
+  return { working, currentNsuids: new Set(inBase.keys()) };
+}
+
+function jpEnrichCandidates(working, force = false) {
+  return working.filter((row) => {
+    if (!row.active_in_base) return false;
+    const nsuid = String(row.nsuid_jp || row.nsuid || "");
+    if (!/^D/i.test(nsuid)) return false;
+    if (!force && typeof row.productCode_jp === "string" && row.productCode_jp.trim() !== "") {
+      if (String(row.platform || "") !== "") return false;
+      return true;
+    }
+    return true;
+  });
+}
+
+async function enrichJpProducts(working, { folder, force = false, concurrency = CONCURRENCY_DEFAULT, onProgress } = {}) {
+  const toProcess = jpEnrichCandidates(working, force);
+  const idxById = new Map();
+  for (let i = 0; i < working.length; i++) {
+    const id = String(working[i].nsuid_jp || working[i].nsuid || "");
+    if (id) idxById.set(id, i);
+  }
+
+  let processed = 0;
+  let updated = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  const browser = await createBrowser();
+  const context = await createContext(browser);
+  try {
+    await pool(toProcess, Math.max(1, concurrency), async (row) => {
+      const nsuid = String(row.nsuid_jp || row.nsuid || "");
+      const needPlatform = String(row.platform || "") === "";
+      const haveCode =
+        typeof row.productCode_jp === "string" && row.productCode_jp.trim() !== "";
+
+      if (!force && haveCode && !needPlatform) {
+        skipped++;
+        processed++;
+        return;
+      }
+
+      const url = buildItemUrl(nsuid);
+      try {
+        await sleep(REQUEST_DELAY_MS + Math.floor(Math.random() * 600));
+        const html = await safeGetWithPage(context, url);
+        const { productCode, english, platform } = extractJPFromHtml(html);
+        const index = idxById.get(nsuid);
+        if (index != null) {
+          if (productCode) {
+            working[index].productCode_jp = productCode;
+            if (english && !working[index].supportLanguage) {
+              working[index].supportLanguage = "en";
+            }
+            updated++;
+            console.log(`✅ ${nsuid} → ${productCode}${english ? " (en)" : ""}${platform ? ` [${platform}]` : ""}`);
+          } else if (!(needPlatform && platform)) {
+            if (folder) {
+              const debugDir = path.join(folder, "debug_html_jp");
+              fs.mkdirSync(debugDir, { recursive: true });
+              fs.writeFileSync(path.join(debugDir, `${nsuid}.html`), html);
+            }
+            console.warn(`⚠️ No productCode_jp found for ${nsuid} (${url}). Saved HTML.`);
+            failed++;
+          }
+          if (String(working[index].platform || "") === "" && platform) {
+            working[index].platform = platform;
+          }
+          working[index].last_checked_at = new Date().toISOString();
+        }
+      } catch (error) {
+        failed++;
+        console.warn(`❌ Failed ${nsuid} → ${error.message}`);
+      } finally {
+        processed++;
+        if (onProgress && (processed % 50 === 0 || processed === toProcess.length)) onProgress();
+      }
+    });
+  } finally {
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+
+  return { candidates: toProcess.length, processed, updated, skipped, failed };
+}
+
+async function run({
+  folder = ROOT,
+  started = new Date().toISOString(),
+  force = false,
+  concurrency = CONCURRENCY_DEFAULT,
+} = {}) {
+  const { items } = await fetchJpSaleItems();
+  const db = catalogDb.openCatalog(folder);
+  try {
+    const prior = catalogDb.getRegionRecords(db, "jp");
+    const { working, currentNsuids } = mergeJpRows(prior, items, started);
+    console.log(`JP union=${working.length} active=${currentNsuids.size}`);
+    const stats = await enrichJpProducts(working, {
+      folder,
+      force,
+      concurrency,
+      onProgress: () => catalogDb.updateListingRecords(db, "jp", working),
+    });
+    const result = catalogDb.saveRegionSnapshot(db, "jp", working, {
+      started,
+      generated: started,
+      currentNsuids,
+    });
+    console.log(
+      `✅ JP master=${result.saved} current=${result.freshSaved} candidates=${stats.candidates} ` +
+        `updated=${stats.updated} skipped=${stats.skipped} failed=${stats.failed}`
+    );
+    return { ...result, active: currentNsuids.size, ...stats };
+  } finally {
+    close(db);
+  }
+}
+
+if (require.main === module) {
+  const args = parseArgs(process.argv.slice(2));
+  run({
+    folder: args.folder ? path.resolve(args.folder) : ROOT,
+    force: Boolean(args.force),
+    concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT,
+  }).catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  mapApiProduct,
+  dedupeByIdOrFallback,
+  extractJPFromHtml,
+  buildApiUrl,
+  extractPageMeta,
+  mergeJpRows,
+  jpEnrichCandidates,
+  fetchJpSaleItems,
+  enrichJpProducts,
+  run,
+};

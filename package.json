@@ -1,0 +1,37 @@
+{
+  "name": "switch-catalog",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Nintendo eShop sale catalog collector with durable SQLite state and static website export.",
+  "scripts": {
+    "test": "node --test",
+    "seed": "node migration/seedFromLegacy.js",
+    "verify:seed": "node migration/verifyLegacySeed.js",
+    "verify:merge": "node migration/verifyMerge.js",
+    "fetch:us": "node fetchUs.js",
+    "fetch:eu": "node fetchEu.js",
+    "fetch:jp": "node fetchJp.js",
+    "fetch:hk": "node fetchHk.js",
+    "fetch:ph": "node fetchPh.js",
+    "merge": "node mergeCatalog.js",
+    "prices": "node getPrices.js",
+    "lowest": "node trackLowest.js",
+    "reference": "node importReference.js",
+    "popularity": "node popularity.js",
+    "build": "node buildWebsite.js",
+    "export": "node exportSwitch.js",
+    "verify": "node verifySwitch.js",
+    "state": "node catalogState.js"
+  },
+  "dependencies": {
+    "@google-analytics/data": "^5.2.0",
+    "axios": "^1.11.0",
+    "better-sqlite3": "^12.4.1",
+    "cheerio": "^1.1.2",
+    "dayjs": "^1.11.18",
+    "string-similarity": "^4.0.4"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}

@@ -1,0 +1,391 @@
+#!/usr/bin/env node
+/**
+ * Nintendo eShop price fetcher writing to prices.sqlite.
+ * Port of switch-games/getPrices.js: reuses cached prices while a sale is
+ * still active, fetches missing/expired regions per group, and records the
+ * current cache plus offer history.
+ */
+
+const fs = require("fs");
+const path = require("path");
+const { ROOT, close } = require("./db");
+const pricesDb = require("./pricesDb");
+const { entryKey } = require("./slug");
+const { sleep } = require("./scrapeUtils");
+
+const PRICE_GET_URL = "https://api.ec.nintendo.com/v1/price";
+const PRICE_LIST_LIMIT = 50;
+const PRICE_GET_LANG = "en";
+const COUNTRY_POOL_SIZE = 1;
+const BACKOFF_BASE_MS = 800;
+
+const regionSets = {
+  US: ["US", "MX", "BR", "CA", "AR"],
+  EU: ["AU", "NZ", "NO", "PL", "CH"],
+  JP: ["JP"],
+  KR: ["KR"],
+  HK: ["HK"],
+  AS: [],
+  PH: ["PH"],
+};
+
+const GROUPS = {
+  us: ["US"],
+  eu: ["EU"],
+  asia: ["JP", "KR", "HK", "AS", "PH"],
+};
+
+function getEntryKey(e) {
+  return entryKey(e);
+}
+
+function activeCountries(groupArg) {
+  const group = String(groupArg || "all").toLowerCase();
+  if (group !== "all" && !GROUPS[group]) {
+    throw new Error(`Unknown group "${groupArg}". Use: us | eu | asia | all`);
+  }
+  const keys = group === "all" ? Object.keys(regionSets) : GROUPS[group];
+  return new Set(keys.flatMap((key) => regionSets[key]));
+}
+
+function saleStillActive(entry, country, now = Date.now()) {
+  const p = entry?.prices?.[country];
+  if (!p) return false;
+  if (p.sale == null || p.sale === "") return false;
+  if (!p.sale_end) return false;
+  const end = new Date(p.sale_end);
+  if (Number.isNaN(end.getTime())) return false;
+  return end.getTime() > now;
+}
+
+function mergePriceMaps(existing = {}, incoming = {}, now = Date.now()) {
+  const merged = { ...existing };
+  for (const [country, price] of Object.entries(incoming || {})) {
+    const current = merged[country];
+    const currentActive = saleStillActive({ prices: { [country]: current } }, country, now);
+    const incomingActive = saleStillActive({ prices: { [country]: price } }, country, now);
+    if (!current || incomingActive || !currentActive) merged[country] = price;
+  }
+  return merged;
+}
+
+function toPriceCache(entries) {
+  const byKey = new Map();
+  for (const entry of entries) {
+    if (entry.active_in_base !== true) continue;
+    const key = getEntryKey(entry);
+    if (!key || Object.keys(entry.prices || {}).length === 0) continue;
+    byKey.set(key, { key, prices: mergePriceMaps(byKey.get(key)?.prices, entry.prices) });
+  }
+  return Array.from(byKey.values());
+}
+
+function hydratePreviousPrices(entries, previous) {
+  const previousByKey = new Map();
+  for (const old of previous || []) {
+    const key = old.key || getEntryKey(old);
+    if (!key) continue;
+    previousByKey.set(key, {
+      ...old,
+      prices: mergePriceMaps(previousByKey.get(key)?.prices, old.prices),
+    });
+  }
+  let copied = 0;
+  for (const entry of entries) {
+    if (entry.active_in_base !== true) continue;
+    const key = getEntryKey(entry);
+    const old = previousByKey.get(key);
+    if (old?.prices) {
+      entry.prices = mergePriceMaps(old.prices, entry.prices);
+      copied++;
+    }
+  }
+  return copied;
+}
+
+/** Normalize API row */
+function formatPriceRow(row) {
+  const reg = row?.regular_price || {};
+  const disc = row?.discount_price || {};
+  const pickRaw = (p) => (p ? p.raw_value ?? null : null);
+  return {
+    regular: pickRaw(reg),
+    regular_currency: reg.currency || null,
+    sale: pickRaw(disc),
+    sale_currency: disc.currency || null,
+    sale_start: disc.start_datetime || null,
+    sale_end: disc.end_datetime || null,
+  };
+}
+
+function mergeBack(entries, country, priceRows, countryToIdToIndexes) {
+  const idMap = countryToIdToIndexes[country] || {};
+  let applied = 0;
+  for (const row of priceRows) {
+    const id = String(row?.title_id || "");
+    const targets = idMap[id];
+    if (!targets) continue;
+    const formatted = formatPriceRow(row);
+    for (const idx of targets) {
+      if (!entries[idx].prices) entries[idx].prices = {};
+      entries[idx].prices[country] = formatted;
+      applied++;
+    }
+  }
+  return applied;
+}
+
+function hasEnglish(value) {
+  if (!value) return false;
+  let tokens = [];
+  if (Array.isArray(value)) tokens = value;
+  else if (typeof value === "string") tokens = value.split(/[\s,;|/]+/);
+  else return false;
+  return tokens.some((tok) => {
+    if (!tok) return false;
+    const t = String(tok).trim().toLowerCase();
+    return t === "en" || t === "english" || /^en([-_][a-z]+)?$/.test(t);
+  });
+}
+
+function supportsEnglishForRegion(entry, region) {
+  switch (region) {
+    case "JP":
+      return hasEnglish(entry.supportLanguage_jp);
+    case "KR":
+      return hasEnglish(entry.supportLanguage_kr);
+    case "HK":
+      return hasEnglish(entry.supportLanguage_hk);
+    default:
+      return true;
+  }
+}
+
+function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {} } = {}) {
+  const active = activeCountries(groupArg);
+  const countryToIds = {};
+  const countryToIdToIndexes = {};
+  let skippedActiveKnownSales = 0;
+
+  const upsert = (country, id, idx) => {
+    if (!active.has(country)) return;
+    if (saleStillActive(entries[idx], country, now)) {
+      skippedActiveKnownSales++;
+      return;
+    }
+    if (!countryToIds[country]) countryToIds[country] = new Set();
+    if (!countryToIdToIndexes[country]) countryToIdToIndexes[country] = {};
+    if (!countryToIdToIndexes[country][id]) countryToIdToIndexes[country][id] = [];
+    countryToIds[country].add(id);
+    countryToIdToIndexes[country][id].push(idx);
+  };
+
+  entries.forEach((e, idx) => {
+    if (!e || e.active_in_base !== true) return;
+    if (e.nsuid_us) regionSets.US.forEach((c) => upsert(c, String(e.nsuid_us), idx));
+    if (e.nsuid_eu) regionSets.EU.forEach((c) => upsert(c, String(e.nsuid_eu), idx));
+    const phNsuid = e.nsuid_ph ?? e.nsuid_as;
+    if (phNsuid) regionSets.PH.forEach((c) => upsert(c, String(phNsuid), idx));
+    if (e.nsuid_jp && supportsEnglishForRegion(e, "JP")) {
+      regionSets.JP.forEach((c) => upsert(c, String(e.nsuid_jp), idx));
+    } else if (e.nsuid_jp) {
+      log(`   ⤷ skip JP (no EN) for idx=${idx} title="${e.title || ""}"`);
+    }
+    if (e.nsuid_kr && supportsEnglishForRegion(e, "KR")) {
+      regionSets.KR.forEach((c) => upsert(c, String(e.nsuid_kr), idx));
+    } else if (e.nsuid_kr) {
+      log(`   ⤷ skip KR (no EN) for idx=${idx} title="${e.title || ""}"`);
+    }
+    if (e.nsuid_hk && supportsEnglishForRegion(e, "HK")) {
+      regionSets.HK.forEach((c) => upsert(c, String(e.nsuid_hk), idx));
+    } else if (e.nsuid_hk) {
+      log(`   ⤷ skip HK (no EN) for idx=${idx} title="${e.title || ""}"`);
+    }
+  });
+
+  const countryToIdsArr = {};
+  for (const [country, set] of Object.entries(countryToIds)) {
+    countryToIdsArr[country] = Array.from(set);
+  }
+  log(`⏭️ Skipped ${skippedActiveKnownSales} country-price checks because sale_end is still active`);
+  return { countryToIds: countryToIdsArr, countryToIdToIndexes, skippedActiveKnownSales };
+}
+
+// ---------- network ----------
+async function fetchPricesPageWithRetry(country, idsChunk, { retries = 3, backoffBase = BACKOFF_BASE_MS } = {}) {
+  const params = new URLSearchParams();
+  params.set("country", country);
+  params.set("limit", String(PRICE_LIST_LIMIT));
+  params.set("lang", PRICE_GET_LANG);
+  idsChunk.forEach((id) => params.append("ids", id));
+  const url = `${PRICE_GET_URL}?${params.toString()}`;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => "");
+        if (res.status === 429 && attempt < retries) {
+          const retryAfter = res.headers.get("retry-after");
+          let waitMs;
+          if (retryAfter) {
+            const n = Number(retryAfter);
+            waitMs = Number.isFinite(n) ? n * 1000 : backoffBase * 2 ** attempt;
+          } else {
+            waitMs = backoffBase * 2 ** attempt;
+          }
+          waitMs += Math.floor(Math.random() * 250);
+          console.log(`   ⚠️  ${country} 429; waiting ${waitMs}ms`);
+          await sleep(waitMs);
+          continue;
+        }
+        throw new Error(`PRICE_get_request_failed ${res.status} ${bodyText}`);
+      }
+      return await res.json();
+    } catch (err) {
+      if (attempt === retries) throw err;
+      const wait = backoffBase * 2 ** attempt + Math.floor(Math.random() * 250);
+      console.log(`   ⚠️  ${country} retry ${attempt + 1} in ${wait}ms (${err.message || err})`);
+      await sleep(wait);
+    }
+  }
+}
+
+async function getPricesForCountry(country, ids) {
+  let acc = [];
+  console.log(`→ Fetching ${ids.length} IDs for ${country}…`);
+  for (let offset = 0; offset < ids.length; offset += PRICE_LIST_LIMIT) {
+    const chunk = ids.slice(offset, offset + PRICE_LIST_LIMIT);
+    const page = await fetchPricesPageWithRetry(country, chunk);
+    if (Array.isArray(page?.prices)) acc = acc.concat(page.prices);
+    console.log(
+      `   ▸ ${country} fetched ${Math.min(offset + PRICE_LIST_LIMIT, ids.length)}/${ids.length} (acc=${acc.length})`
+    );
+  }
+  console.log(`✓ Completed ${country} (${acc.length} rows)`);
+  return { country, prices: acc };
+}
+
+async function runPool(tasks, concurrency) {
+  let i = 0;
+  let active = 0;
+  return new Promise((resolve, reject) => {
+    const next = () => {
+      if (i >= tasks.length && active === 0) return resolve();
+      while (active < concurrency && i < tasks.length) {
+        const idx = i++;
+        active++;
+        Promise.resolve()
+          .then(tasks[idx])
+          .then(() => {
+            active--;
+            next();
+          })
+          .catch(reject);
+      }
+    };
+    next();
+  });
+}
+
+async function run({
+  folder = ROOT,
+  groupArg = "all",
+  entriesPath = path.resolve(__dirname, "output/merged_enriched.json"),
+  now = Date.now(),
+  observedAt = new Date().toISOString(),
+  fetchCountry = getPricesForCountry,
+} = {}) {
+  activeCountries(groupArg); // validates the group before doing anything
+  if (!fs.existsSync(entriesPath)) throw new Error(`Missing input file: ${entriesPath}`);
+  const entries = JSON.parse(fs.readFileSync(entriesPath, "utf8"));
+  if (!Array.isArray(entries)) throw new Error("Expected top-level array in merged_enriched.json");
+  console.log(`Loaded ${entries.length} entries (group: ${groupArg})`);
+
+  const pricesDbConn = pricesDb.openPrices(folder);
+  try {
+    const previous = pricesDb.loadPrices(pricesDbConn);
+    const copied = hydratePreviousPrices(entries, previous);
+    console.log(`♻️ Reused previous prices for ${copied}/${entries.length} entries`);
+
+    const { countryToIds, countryToIdToIndexes } = buildCountryBatches(entries, {
+      groupArg,
+      now,
+      log: console.log,
+    });
+    const countries = Object.keys(countryToIds).filter((c) => (countryToIds[c]?.length ?? 0) > 0);
+    console.log(`Countries to fetch (${countries.length}): ${countries.join(", ") || "(none)"}`);
+    countries.forEach((c) => console.log(`  - ${c}: ${countryToIds[c].length} IDs`));
+
+    const failedCountries = [];
+    const tasks = countries.map((country) => async () => {
+      try {
+        const { prices } = await fetchCountry(country, countryToIds[country]);
+        mergeBack(entries, country, prices, countryToIdToIndexes);
+        await sleep(150);
+      } catch (err) {
+        console.error(`❌ FAILED ${country}: ${err.message || err}`);
+        failedCountries.push(country);
+      }
+    });
+    await runPool(tasks, COUNTRY_POOL_SIZE);
+    if (failedCountries.length > 0) {
+      throw new Error(`Price fetching failed for: ${failedCountries.join(", ")}`);
+    }
+
+    const priceCache = toPriceCache(entries);
+    const rows = pricesDb.replacePrices(pricesDbConn, priceCache, observedAt);
+    const offers = pricesDb.recordOffers(pricesDbConn, priceCache, observedAt);
+    console.log(
+      `✅ prices.sqlite: ${priceCache.length} entries, ${rows} price rows, ${offers} offer observations`
+    );
+    return { entries: entries.length, cacheEntries: priceCache.length, rows, offers };
+  } finally {
+    close(pricesDbConn);
+  }
+}
+
+function parseArgs(argv) {
+  const args = { folder: ROOT, group: "all", entries: null };
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--folder") args.folder = argv[++i];
+    else if (arg.startsWith("--folder=")) args.folder = arg.slice(9);
+    else if (arg === "--entries") args.entries = argv[++i];
+    else if (arg.startsWith("--entries=")) args.entries = arg.slice(10);
+    else positional.push(arg);
+  }
+  if (positional[0]) args.group = positional[0];
+  return args;
+}
+
+if (require.main === module) {
+  const args = parseArgs(process.argv.slice(2));
+  run({
+    folder: path.resolve(args.folder),
+    groupArg: args.group,
+    entriesPath: path.resolve(args.entries || path.resolve(__dirname, "output/merged_enriched.json")),
+  }).catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  regionSets,
+  GROUPS,
+  getEntryKey,
+  activeCountries,
+  saleStillActive,
+  mergePriceMaps,
+  toPriceCache,
+  hydratePreviousPrices,
+  formatPriceRow,
+  mergeBack,
+  hasEnglish,
+  supportsEnglishForRegion,
+  buildCountryBatches,
+  getPricesForCountry,
+  run,
+};
