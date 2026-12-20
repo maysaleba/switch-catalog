@@ -15,6 +15,7 @@ const Database = require("better-sqlite3");
 const ROOT = path.resolve(__dirname, ".switch-catalog");
 const BUCKETS = 512;
 const FIRST_PAGE = 40;
+const HOME_PREVIEW_COUNT = 6;
 
 function bucketForSlug(slug, bucketCount = BUCKETS) {
   let hash = 0x811c9dc5;
@@ -68,6 +69,43 @@ function firstPage(cards) {
     .slice(0, FIRST_PAGE);
 }
 
+// Home page summary: mirrors the website's trending/new selection so the home
+// page can render from a few KB instead of the whole catalog.
+function isValidSale(card) {
+  const started = card?.SaleStarted;
+  if (!started || started === "0000-00-00") return false;
+  return !Number.isNaN(new Date(started).getTime());
+}
+
+function hasReviewScore(card) {
+  const score = Number(card?.SCORE);
+  return Number.isFinite(score) && score > 0;
+}
+
+function uniqueByTitle(cards) {
+  const seen = new Set();
+  return cards.filter((card) => {
+    const key = String(card?.Title || "").trim().toLowerCase();
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function homeSummary(cards, count = HOME_PREVIEW_COUNT) {
+  const onSale = cards.filter(isValidSale);
+  const trending = uniqueByTitle(
+    [...onSale].sort((a, b) => b.Popularity - a.Popularity)
+  ).slice(0, count);
+  const fresh = uniqueByTitle(
+    [...onSale]
+      .filter(hasReviewScore)
+      .sort((a, b) => new Date(b.SaleStarted) - new Date(a.SaleStarted) || b.SCORE - a.SCORE)
+  ).slice(0, count);
+  return { count: uniqueByTitle(onSale).length, trending, new: fresh };
+}
+
 function exportData(source, destination, { bucketCount = BUCKETS, firstCount = FIRST_PAGE } = {}) {
   if (!fs.existsSync(source)) throw new Error(`Missing Switch database: ${source}`);
   const db = new Database(source, { readonly: true, fileMustExist: true });
@@ -106,18 +144,19 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
     const preview = firstPage(sorted).slice(0, firstCount);
     const firstBytes = writeGzip(path.join(temp, "first.json.gz"), preview);
     const catalogBytes = writeGzip(path.join(temp, "catalog.json.gz"), sorted);
+    const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(sorted));
     writeGzip(path.join(temp, "status.json.gz"), status);
 
     for (const name of fs.readdirSync(temp)) {
       fs.renameSync(path.join(temp, name), path.join(destination, name));
     }
-    const total = catalogBytes + firstBytes + sizes.reduce((sum, size) => sum + size, 0);
+    const total = catalogBytes + firstBytes + homeBytes + sizes.reduce((sum, size) => sum + size, 0);
     console.log(
-      `${sorted.length} games. catalog=${catalogBytes} first=${firstBytes} ` +
+      `${sorted.length} games. catalog=${catalogBytes} first=${firstBytes} home=${homeBytes} ` +
         `median=${sizes.slice().sort((a, b) => a - b)[Math.floor(bucketCount / 2)]} max=${Math.max(...sizes)} ` +
         `total=${total} bytes`
     );
-    return { count: sorted.length, catalogBytes, firstBytes, total, buckets: bucketCount };
+    return { count: sorted.length, catalogBytes, firstBytes, homeBytes, total, buckets: bucketCount };
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -154,10 +193,12 @@ if (require.main === module) {
 module.exports = {
   BUCKETS,
   FIRST_PAGE,
+  HOME_PREVIEW_COUNT,
   bucketForSlug,
   scoreValue,
   popularityValue,
   sortStorage,
   firstPage,
+  homeSummary,
   exportData,
 };

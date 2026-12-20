@@ -40,7 +40,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     }
   }
 
-  const required = ["catalog.json.gz", "first.json.gz", "status.json.gz"];
+  const required = ["catalog.json.gz", "first.json.gz", "home.json.gz", "status.json.gz"];
   for (const name of required) {
     const file = path.join(dataDir, name);
     if (!fs.existsSync(file)) failures.push(`missing ${name}`);
@@ -62,6 +62,22 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     const first = readGzipJson(firstFile);
     if (!Array.isArray(first) || !first.length) failures.push("first.json.gz invalid");
     report.push(`ok first.json.gz: ${first.length} cards`);
+  }
+
+  const homeFile = path.join(dataDir, "home.json.gz");
+  if (fs.existsSync(homeFile)) {
+    const home = readGzipJson(homeFile);
+    const lists = [home?.trending, home?.new];
+    if (!home || typeof home !== "object" || Array.isArray(home)) failures.push("home.json.gz invalid");
+    else if (!Number.isFinite(home.count) || home.count < 0) failures.push("home.json.gz count invalid");
+    else if (lists.some((list) => !Array.isArray(list))) failures.push("home.json.gz lists invalid");
+    else if (lists.some((list) => list.some((card) => !card?.Slug))) {
+      failures.push("home.json.gz card missing Slug");
+    } else {
+      report.push(
+        `ok home.json.gz: ${home.count} titles, ${home.trending.length} trending, ${home.new.length} new`
+      );
+    }
   }
 
   const statusFile = path.join(dataDir, "status.json.gz");

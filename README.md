@@ -119,6 +119,7 @@ node verifySwitch.js --output output/switch-data
 
 - `catalog.json.gz` — all current sale cards
 - `first.json.gz` — 40-card preview ordered by popularity then score
+- `home.json.gz` — compact home page summary: `{count, trending, new}` (6 cards each) so the home page does not need the full catalog
 - `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512
 - `status.json.gz` — slug → `{country: low status}`
 

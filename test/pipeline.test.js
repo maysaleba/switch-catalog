@@ -522,4 +522,12 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
   );
   assert.equal(status["alpha-game-switch"].US, "matches_low");
+
+  const home = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "home.json.gz"))).toString("utf8")
+  );
+  assert.equal(home.count, 2);
+  assert.deepEqual(home.trending.map((row) => row.Slug).sort(), ["alpha-game-switch", "beta-game-switch"]);
+  // New list keeps scored titles only, newest sale first.
+  assert.deepEqual(home.new.map((row) => row.Slug), ["alpha-game-switch"]);
 });
