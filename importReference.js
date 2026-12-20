@@ -14,10 +14,13 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+const DEFAULT_HLTB = path.resolve(__dirname, "hltb.json");
+const DEFAULT_METACRITIC = path.resolve(__dirname, "metacritic_switch.csv");
+
 function run({
   folder = ROOT,
-  hltbPath = path.resolve(__dirname, "../switch-games/hltb.json"),
-  metacriticPath = path.resolve(__dirname, "../switch-games/metacritic_switch.csv"),
+  hltbPath = DEFAULT_HLTB,
+  metacriticPath = DEFAULT_METACRITIC,
   log = console.log,
 } = {}) {
   const result = {};
@@ -54,8 +57,8 @@ function run({
 function parseArgs(argv) {
   const args = {
     folder: ROOT,
-    hltb: path.resolve(__dirname, "../switch-games/hltb.json"),
-    metacritic: path.resolve(__dirname, "../switch-games/metacritic_switch.csv"),
+    hltb: DEFAULT_HLTB,
+    metacritic: DEFAULT_METACRITIC,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

@@ -99,13 +99,13 @@ node migration/verifyMerge.js --fresh tmp-check/merged_enriched.json
 ```powershell
 node getPrices.js all                       # or us | eu | asia
 node trackLowest.js
-node importReference.js --hltb ..\switch-games\hltb.json --metacritic ..\switch-games\metacritic_switch.csv
+node importReference.js
 node popularity.js                          # uses GCP_SERVICE_ACCOUNT_JSON, GA_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS
 ```
 
 - `getPrices.js` reads `output/merged_enriched.json` and the previous cache from `prices.sqlite`, reuses cached prices while `sale_end` is active, fetches missing/expired countries for the selected group, then replaces the current cache and appends offer observations.
 - `trackLowest.js` reads `prices.sqlite` + `lowest.sqlite`, fetches USD→PHP FX rates, applies the `global_php_v5` status rules (including excluded countries and Argentina ARS tax), saves `lowest.sqlite`, and writes `output/current_sale_status.json`.
-- `importReference.js` replaces `hltb.sqlite` / `metacritic.sqlite` from the legacy reference files, preserving source row order for tie-breaking.
+- `importReference.js` replaces `hltb.sqlite` / `metacritic.sqlite` from `hltb.json` and `metacritic_switch.csv` at the repository root (override with `--hltb` / `--metacritic`), preserving source row order for tie-breaking.
 - `popularity.js` fetches GA4 views for Switch game pages (last URL segment) and caches them in `popularity.sqlite` with a fetch timestamp; consumers ignore a cache older than 24 hours.
 
 ## Website build and static export
@@ -138,7 +138,7 @@ node verifySwitch.js --output output/switch-data
 Unselected regions keep their existing catalog and cached prices from the restored state; merge, lowest tracking, reference import, popularity, build, export, and backup still run for the whole dataset. Playwright Chromium is only installed for `all` and `asia`.
 
 1. Runs `npm test`, restores the latest encrypted state asset from the draft release identified by the `STATE_RELEASE_ID` repository variable (decrypted with `SWITCH_STATE_KEY`), and installs Playwright Chromium when needed.
-2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (downloads the current HLTB/Metacritic reference files from `switch-games`), and `popularity.js`.
+2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (imports the repository's `hltb.json` and `metacritic_switch.csv`), and `popularity.js`.
 3. Builds `switch.sqlite`, verifies it, and exports `output/switch-data`.
 4. Saves a new encrypted snapshot, verifies the restore, uploads it to the draft release, and prunes old snapshots to keep the seed plus seven recent runs.
 5. Deploys `_site/switch-data` to GitHub Pages; the site is served at `/switch-catalog/switch-data/`.

@@ -113,11 +113,7 @@ jobs:
         run: node trackLowest.js
 
       - name: Import reference datasets
-        run: |
-          mkdir -p .switch-catalog/refs
-          curl -fsSL https://raw.githubusercontent.com/maysaleba/switch-games/main/hltb.json -o .switch-catalog/refs/hltb.json
-          curl -fsSL https://raw.githubusercontent.com/maysaleba/switch-games/main/metacritic_switch.csv -o .switch-catalog/refs/metacritic_switch.csv
-          node importReference.js --hltb .switch-catalog/refs/hltb.json --metacritic .switch-catalog/refs/metacritic_switch.csv
+        run: node importReference.js
 
       - name: Update Switch popularity
         env:
