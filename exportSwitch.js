@@ -16,6 +16,7 @@ const ROOT = path.resolve(__dirname, ".switch-catalog");
 const BUCKETS = 512;
 const FIRST_PAGE = 40;
 const HOME_PREVIEW_COUNT = 6;
+const CHUNK_SIZE = 400;
 
 function bucketForSlug(slug, bucketCount = BUCKETS) {
   let hash = 0x811c9dc5;
@@ -55,18 +56,82 @@ function sortStorage(cards) {
   });
 }
 
+function popularOrder(cards) {
+  return [...cards].sort((a, b) => {
+    const pa = popularityValue(a);
+    const pb = popularityValue(b);
+    if (pa !== pb) return pb - pa;
+    const sa = scoreValue(a);
+    const sb = scoreValue(b);
+    if (sa !== sb) return sb - sa;
+    return String(a.Slug).localeCompare(String(b.Slug));
+  });
+}
+
+// Mirrors the website's "New Discounts" sorter, applied to the stored order:
+// newest SaleStarted first, then review SCORE (missing scores compare as ties).
+function newDiscountsOrder(cards) {
+  return popularOrder(cards).sort((a, b) =>
+    (new Date(b.SaleStarted) - new Date(a.SaleStarted)) || (b.SCORE - a.SCORE));
+}
+
 function firstPage(cards) {
-  return [...cards]
-    .sort((a, b) => {
-      const pa = popularityValue(a);
-      const pb = popularityValue(b);
-      if (pa !== pb) return pb - pa;
-      const sa = scoreValue(a);
-      const sb = scoreValue(b);
-      if (sa !== sb) return sb - sa;
-      return String(a.Slug).localeCompare(String(b.Slug));
-    })
-    .slice(0, FIRST_PAGE);
+  return popularOrder(cards).slice(0, FIRST_PAGE);
+}
+
+function isDealCard(card) {
+  return card?.SaleStarted !== "0000-00-00";
+}
+
+function platformMatches(card, route) {
+  return String(card?.platform || "").toLowerCase().includes(route);
+}
+
+function chunks(rows, size = CHUNK_SIZE) {
+  const parts = [];
+  for (let index = 0; index < rows.length; index += size) {
+    parts.push(rows.slice(index, index + size));
+  }
+  return parts;
+}
+
+function popularCover(cards) {
+  let best;
+  for (const game of cards) {
+    if (!game.Image || !Number.isFinite(Number(game.Popularity))) continue;
+    if (!best || Number(game.Popularity) > Number(best.Popularity)) best = game;
+  }
+  return best?.Image || null;
+}
+
+// Same lists as the website: /switch shows every active deal, /switch-2 only
+// "Nintendo Switch 2" rows. Chunk cards carry their per-country low statuses
+// (LowStatuses) so the default list views never need status.json.gz.
+function switchListFiles(cards, status) {
+  const deals = cards.filter(isDealCard);
+  const switchRows = deals.filter((card) => platformMatches(card, "switch"));
+  const switch2Rows = deals.filter((card) => platformMatches(card, "switch 2"));
+  const withStatus = (rows) =>
+    rows.map((card) => ({ ...card, LowStatuses: status[card.Slug] || {} }));
+  const files = new Map();
+  const add = (prefix, rows) => {
+    chunks(rows).forEach((part, index) => {
+      files.set(`${prefix}-${index}.json.gz`, withStatus(part));
+    });
+  };
+  add("popular", popularOrder(switchRows));
+  add("new-discounts", newDiscountsOrder(switchRows));
+  add("switch2-popular", popularOrder(switch2Rows));
+  add("switch2-new-discounts", newDiscountsOrder(switch2Rows));
+  return {
+    files,
+    meta: {
+      total: switchRows.length,
+      switch2Total: switch2Rows.length,
+      chunkSize: CHUNK_SIZE,
+      cover: popularCover(cards),
+    },
+  };
 }
 
 // Home page summary: mirrors the website's trending/new selection so the home
@@ -146,17 +211,28 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
     const catalogBytes = writeGzip(path.join(temp, "catalog.json.gz"), sorted);
     const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(sorted));
     writeGzip(path.join(temp, "status.json.gz"), status);
+    const lists = switchListFiles(sorted, status);
+    let chunkBytes = 0;
+    for (const [name, rows] of lists.files) {
+      chunkBytes += writeGzip(path.join(temp, name), rows);
+    }
+    const metaBytes = writeGzip(path.join(temp, "meta.json.gz"), lists.meta);
 
+    const chunkName = /^(?:switch2-)?(?:popular|new-discounts)-\d+\.json\.gz$/;
+    for (const existing of fs.readdirSync(destination)) {
+      if (chunkName.test(existing)) fs.rmSync(path.join(destination, existing));
+    }
     for (const name of fs.readdirSync(temp)) {
       fs.renameSync(path.join(temp, name), path.join(destination, name));
     }
     const total = catalogBytes + firstBytes + homeBytes + sizes.reduce((sum, size) => sum + size, 0);
     console.log(
       `${sorted.length} games. catalog=${catalogBytes} first=${firstBytes} home=${homeBytes} ` +
+        `chunks=${lists.files.size} (${chunkBytes} bytes) meta=${metaBytes} ` +
         `median=${sizes.slice().sort((a, b) => a - b)[Math.floor(bucketCount / 2)]} max=${Math.max(...sizes)} ` +
         `total=${total} bytes`
     );
-    return { count: sorted.length, catalogBytes, firstBytes, homeBytes, total, buckets: bucketCount };
+    return { count: sorted.length, catalogBytes, firstBytes, homeBytes, chunkBytes, metaBytes, total, buckets: bucketCount };
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -194,11 +270,15 @@ module.exports = {
   BUCKETS,
   FIRST_PAGE,
   HOME_PREVIEW_COUNT,
+  CHUNK_SIZE,
   bucketForSlug,
   scoreValue,
   popularityValue,
   sortStorage,
+  popularOrder,
+  newDiscountsOrder,
   firstPage,
   homeSummary,
+  switchListFiles,
   exportData,
 };

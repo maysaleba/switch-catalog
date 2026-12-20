@@ -523,6 +523,19 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   );
   assert.equal(status["alpha-game-switch"].US, "matches_low");
 
+  const meta = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "meta.json.gz"))).toString("utf8")
+  );
+  assert.equal(meta.total, 2);
+  assert.equal(meta.switch2Total, 0);
+  assert.equal(meta.chunkSize, exportSwitch.CHUNK_SIZE);
+  const popularChunk = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "popular-0.json.gz"))).toString("utf8")
+  );
+  assert.equal(popularChunk.length, 2);
+  assert.equal(popularChunk.find((row) => row.Slug === "alpha-game-switch").LowStatuses.US, "matches_low");
+  assert.equal(fs.existsSync(path.join(dataDir, "switch2-popular-0.json.gz")), false);
+
   const home = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "home.json.gz"))).toString("utf8")
   );

@@ -9,7 +9,7 @@ const zlib = require("zlib");
 const Database = require("better-sqlite3");
 
 const ROOT = path.resolve(__dirname, ".switch-catalog");
-const { BUCKETS } = require("./exportSwitch");
+const { BUCKETS, switchListFiles } = require("./exportSwitch");
 
 function readGzipJson(file) {
   return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString("utf8"));
@@ -40,7 +40,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     }
   }
 
-  const required = ["catalog.json.gz", "first.json.gz", "home.json.gz", "status.json.gz"];
+  const required = ["catalog.json.gz", "first.json.gz", "home.json.gz", "status.json.gz", "meta.json.gz"];
   for (const name of required) {
     const file = path.join(dataDir, name);
     if (!fs.existsSync(file)) failures.push(`missing ${name}`);
@@ -81,12 +81,50 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
   }
 
   const statusFile = path.join(dataDir, "status.json.gz");
+  let status = null;
   if (fs.existsSync(statusFile)) {
-    const status = readGzipJson(statusFile);
+    status = readGzipJson(statusFile);
     if (!status || typeof status !== "object" || Array.isArray(status)) {
       failures.push("status.json.gz invalid");
     } else {
       report.push(`ok status.json.gz: ${Object.keys(status).length} slugs`);
+    }
+  }
+
+  const metaFile = path.join(dataDir, "meta.json.gz");
+  if (fs.existsSync(metaFile)) {
+    const meta = readGzipJson(metaFile);
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)
+        || !Number.isFinite(meta.total) || !Number.isFinite(meta.switch2Total)
+        || !Number.isFinite(meta.chunkSize)) {
+      failures.push("meta.json.gz invalid");
+    } else {
+      report.push(`ok meta.json.gz: ${meta.total} games, ${meta.switch2Total} Switch 2`);
+    }
+  }
+
+  if (catalog.length && status) {
+    const expected = switchListFiles(catalog, status);
+    if (fs.existsSync(metaFile)) {
+      const meta = readGzipJson(metaFile);
+      if (JSON.stringify(meta) !== JSON.stringify(expected.meta)) {
+        failures.push("meta.json.gz does not match catalog");
+      }
+    }
+    const actualNames = fs.readdirSync(dataDir)
+      .filter((name) => /^(?:switch2-)?(?:popular|new-discounts)-\d+\.json\.gz$/.test(name))
+      .sort();
+    const expectedNames = [...expected.files.keys()].sort();
+    if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+      failures.push(`chunk files ${actualNames.length} != expected ${expectedNames.length}`);
+    } else {
+      for (const name of expectedNames) {
+        const rows = readGzipJson(path.join(dataDir, name));
+        if (JSON.stringify(rows) !== JSON.stringify(expected.files.get(name))) {
+          failures.push(`${name} does not match catalog order`);
+        }
+      }
+      report.push(`ok chunks: ${expectedNames.length} files (${expected.meta.total} switch / ${expected.meta.switch2Total} switch-2)`);
     }
   }
 

@@ -120,10 +120,13 @@ node verifySwitch.js --output output/switch-data
 - `catalog.json.gz` — all current sale cards
 - `first.json.gz` — 40-card preview ordered by popularity then score
 - `home.json.gz` — compact home page summary: `{count, trending, new}` (6 cards each) so the home page does not need the full catalog
+- `popular-*.json.gz` / `new-discounts-*.json.gz` — 400-card chunks for the `/switch` list in Popular / New Discounts order; each card embeds its `LowStatuses` so the default views skip `status.json.gz`
+- `switch2-popular-*.json.gz` / `switch2-new-discounts-*.json.gz` — the same chunks restricted to Nintendo Switch 2 for `/switch-2`
+- `meta.json.gz` — `{total, switch2Total, chunkSize, cover}` used for pagination and the hero image
 - `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512
 - `status.json.gz` — slug → `{country: low status}`
 
-`verifySwitch.js` checks the database and every exported bucket before publishing.
+`verifySwitch.js` checks the database, buckets, metadata, and chunk files against the catalog order before publishing.
 
 ## GitHub Actions workflow
 
