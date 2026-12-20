@@ -71,6 +71,8 @@ node fetchHk.js
 node mergeCatalog.js
 ```
 
+To run a single group locally (same groups as the workflow): `node fetchUs.js` for `us`; `node fetchEu.js` for `eu`; `node fetchPh.js`, `node fetchJp.js`, `node fetchHk.js` for `asia`; then `node getPrices.js <all|us|eu|asia>`, `node trackLowest.js`, and `node buildWebsite.js --output output/switch-data`.
+
 - `fetchUs.js`: Algolia deals fetch + product-code enrichment (`--check-url`, `--refresh-nsuid`).
 - `fetchEu.js`: Nintendo EU search API.
 - `fetchJp.js`: JP listing API with Playwright bearer capture + item-page product code/platform/language enrichment (`--force`, `--concurrency`).
@@ -118,10 +120,19 @@ node verifySwitch.js --output output/switch-data
 
 ## GitHub Actions workflow
 
-`.github/workflows/publish-data.yml` runs only via `workflow_dispatch` on `main`:
+`.github/workflows/publish-data.yml` runs only via `workflow_dispatch` on `main` and accepts a `price_group` input:
 
-1. Runs `npm test`, restores the latest encrypted state asset from the draft release identified by the `STATE_RELEASE_ID` repository variable (decrypted with `SWITCH_STATE_KEY`), and installs Playwright Chromium.
-2. Runs the five regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js all`, `trackLowest.js`, `importReference.js` (downloads the current HLTB/Metacritic reference files from `switch-games`), and `popularity.js`.
+| Group | Scrapers run | Countries price-checked |
+|---|---|---|
+| `all` (default) | EU, US, PH, JP, HK | all |
+| `us` | US | US, MX, BR, CA, AR |
+| `eu` | EU | AU, NZ, NO, PL, CH |
+| `asia` | PH, JP, HK | JP, KR, HK, PH |
+
+Unselected regions keep their existing catalog and cached prices from the restored state; merge, lowest tracking, reference import, popularity, build, export, and backup still run for the whole dataset. Playwright Chromium is only installed for `all` and `asia`.
+
+1. Runs `npm test`, restores the latest encrypted state asset from the draft release identified by the `STATE_RELEASE_ID` repository variable (decrypted with `SWITCH_STATE_KEY`), and installs Playwright Chromium when needed.
+2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (downloads the current HLTB/Metacritic reference files from `switch-games`), and `popularity.js`.
 3. Builds `switch.sqlite`, verifies it, and exports `output/switch-data`.
 4. Saves a new encrypted snapshot, verifies the restore, uploads it to the draft release, and prunes old snapshots to keep the seed plus seven recent runs.
 5. Deploys `_site/switch-data` to GitHub Pages; the site is served at `/switch-catalog/switch-data/`.

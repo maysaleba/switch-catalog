@@ -2,6 +2,12 @@ name: Refresh Switch data
 
 on:
   workflow_dispatch:
+    inputs:
+      price_group:
+        description: 'Price region group'
+        type: choice
+        default: all
+        options: [all, us, eu, asia]
 
 permissions: {}
 
@@ -28,10 +34,25 @@ jobs:
           node-version: '24'
           cache: npm
 
+      - name: Select region group
+        env:
+          INPUT_GROUP: ${{ inputs.price_group }}
+        shell: bash
+        run: |
+          GROUP="${INPUT_GROUP:-all}"
+          case "$GROUP" in
+            all|us|eu|asia) ;;
+            *) echo "Unknown price_group: $GROUP"; exit 1 ;;
+          esac
+          echo "Region group: $GROUP"
+          echo "GROUP=$GROUP" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         run: npm ci --include=dev
 
+      # Only JP and HK fetches use a browser.
       - name: Install Playwright Chromium
+        if: ${{ env.GROUP == 'asia' || env.GROUP == 'all' }}
         run: npx playwright install chromium --with-deps
 
       - name: Run tests
@@ -60,11 +81,13 @@ jobs:
             node "$script" >"$log" 2>&1 &
             pids+=("$!:$script:$log")
           }
-          run_region fetchEu.js
-          run_region fetchPh.js
-          run_region fetchUs.js
-          run_region fetchJp.js
-          run_region fetchHk.js
+          if [ "$GROUP" = all ] || [ "$GROUP" = eu ]; then run_region fetchEu.js; fi
+          if [ "$GROUP" = all ] || [ "$GROUP" = us ]; then run_region fetchUs.js; fi
+          if [ "$GROUP" = all ] || [ "$GROUP" = asia ]; then
+            run_region fetchPh.js
+            run_region fetchJp.js
+            run_region fetchHk.js
+          fi
 
           failed=0
           for entry in "${pids[@]}"; do
@@ -83,7 +106,8 @@ jobs:
         run: node mergeCatalog.js
 
       - name: Fetch regional prices
-        run: node getPrices.js all
+        shell: bash
+        run: node getPrices.js "${GROUP:-all}"
 
       - name: Track lowest prices
         run: node trackLowest.js
