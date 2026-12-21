@@ -125,6 +125,25 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(row.ESRBRating, "GAME");
   assert.equal(row.NumberofPlayers, "https://shope.ee/5ALD8alAHo");
   assert.equal(row.OpenCriticURL.includes("alpha-game"), true);
+  assert.deepEqual(row.screenshots, []);
+});
+
+test("row builder turns screenshot public IDs into Nintendo asset URLs", () => {
+  assert.deepEqual(rowBuilder.buildScreenshotUrls({}), []);
+  assert.deepEqual(rowBuilder.buildScreenshotUrls({ screenshots: ["", "  "] }), []);
+  assert.deepEqual(
+    rowBuilder.buildScreenshotUrls({
+      screenshots: ["store/software/switch/1/a", "/store/software/switch/1/b", "store/software/switch/1/a"],
+    }),
+    [
+      "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/1/a",
+      "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/1/b",
+    ]
+  );
+  assert.deepEqual(
+    rowBuilder.buildScreenshotUrls({ screenshots: ["https://cdn.example/shot.jpg"] }),
+    ["https://cdn.example/shot.jpg"]
+  );
 });
 
 test("row builder formats SaleEnds and SaleStarted in UTC", () => {
@@ -439,6 +458,7 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
         publisher: "Pub",
         releaseDate: "2025-01-01T00:00:00.000Z",
         imageSquare: "https://img/a.jpg",
+        screenshots: ["store/software/switch/70010000000001/shot-a"],
         nsuid_us: "70010000000001",
         active_in_base: true,
       },
@@ -518,6 +538,17 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   assert.equal(alpha.MainStory, 2);
   assert.equal(alpha.SCORE, "80");
   assert.equal(alpha.Popularity, "9");
+  // Screenshots stay in detail buckets, never in the list files.
+  assert.equal(alpha.screenshots, undefined);
+  const bucketFiles = fs.readdirSync(dataDir).filter((name) => /^\d+\.json\.gz$/.test(name));
+  const bucketItems = bucketFiles.flatMap((name) =>
+    JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dataDir, name))).toString("utf8"))
+  );
+  const alphaBucket = bucketItems.find((row) => row.Slug === "alpha-game-switch");
+  assert.deepEqual(alphaBucket.screenshots, [
+    "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/70010000000001/shot-a",
+  ]);
+  assert.deepEqual(bucketItems.find((row) => row.Slug === "beta-game-switch").screenshots, []);
   const status = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
   );

@@ -209,6 +209,24 @@ function buildMexPrice(g) {
   return "";
 }
 
+const SCREENSHOT_URL_PREFIX = "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/";
+
+// US gallery public IDs -> full-size screenshot URLs. The website derives
+// smaller variants from these URLs for the carousel and preview strip.
+function buildScreenshotUrls(g) {
+  const list = Array.isArray(g?.screenshots) ? g.screenshots : [];
+  const urls = [];
+  for (const value of list) {
+    const id = String(value || "").trim();
+    if (!id) continue;
+    const url = /^https?:\/\//i.test(id)
+      ? id
+      : `${SCREENSHOT_URL_PREFIX}${id.replace(/^\/+/, "")}`;
+    if (!urls.includes(url)) urls.push(url);
+  }
+  return urls;
+}
+
 function pickRegular(prices) {
   for (const code of REGULAR_FALLBACK) {
     const p = prices?.[code];
@@ -261,6 +279,7 @@ function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity })
   const hltb = matchHltb ? matchHltb(g.title || "") : EMPTY_HLTB;
   const Image = buildImageUrl(g);
   const MexPrice = buildMexPrice(g);
+  const Screenshots = buildScreenshotUrls(g);
   const regularPick = pickRegular(prices);
   const metaSlug = normalizeForMetacritic(applySlugReplacements(rawSlug, replacements));
 
@@ -302,6 +321,7 @@ function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity })
     MainExtra: hltb.MainExtra,
     SalePrice: salePriceUS,
     Popularity: popularity ?? null,
+    screenshots: Screenshots,
   };
 
   for (const [code, label] of Object.entries(REGION_KEY_MAP)) {
@@ -381,6 +401,7 @@ module.exports = {
   normalizeForMetacritic,
   buildImageUrl,
   buildMexPrice,
+  buildScreenshotUrls,
   pickRegular,
   ensureAllRegionKeys,
   buildMetacriticMap,

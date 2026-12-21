@@ -35,6 +35,8 @@ const NON_METADATA_FIELDS = new Set([
   "__rowId",
   "__nomatch_debug",
   "prices",
+  // Refreshed with each US listing fetch; not durable game metadata.
+  "screenshots",
 ]);
 
 function openGames(folder) {

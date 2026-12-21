@@ -200,18 +200,21 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
   for (const card of sorted) {
     buckets[bucketForSlug(card.Slug, bucketCount)].push(card);
   }
+  // Screenshot galleries only belong to the detail buckets; keeping them out
+  // of the catalog, chunks, preview, and home summary keeps list payloads small.
+  const listCards = sorted.map(({ screenshots, ...card }) => card);
 
   destination = path.resolve(destination);
   fs.mkdirSync(destination, { recursive: true });
   const temp = fs.mkdtempSync(path.join(destination, ".export-"));
   try {
     const sizes = buckets.map((items, index) => writeGzip(path.join(temp, `${index}.json.gz`), items));
-    const preview = firstPage(sorted).slice(0, firstCount);
+    const preview = firstPage(listCards).slice(0, firstCount);
     const firstBytes = writeGzip(path.join(temp, "first.json.gz"), preview);
-    const catalogBytes = writeGzip(path.join(temp, "catalog.json.gz"), sorted);
-    const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(sorted));
+    const catalogBytes = writeGzip(path.join(temp, "catalog.json.gz"), listCards);
+    const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(listCards));
     writeGzip(path.join(temp, "status.json.gz"), status);
-    const lists = switchListFiles(sorted, status);
+    const lists = switchListFiles(listCards, status);
     let chunkBytes = 0;
     for (const [name, rows] of lists.files) {
       chunkBytes += writeGzip(path.join(temp, name), rows);

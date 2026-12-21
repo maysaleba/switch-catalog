@@ -193,7 +193,7 @@ function sortKeysPretty(item) {
     "title", "url", "urlKey", "platform", "genres", "releaseDate", "publisher", "dlcType",
     "playerCount",
     "imageSquare", "imageSquare_us", "imageSquare_eu", "imageSquare_jp", "imageSquare_hk",
-    "imageSquare_as", "imageSquare_ph", "imageSquare_kr", "imageKey",
+    "imageSquare_as", "imageSquare_ph", "imageSquare_kr", "imageKey", "screenshots",
     "nsuid_us", "nsuid_eu", "nsuid_jp", "nsuid_hk", "nsuid_as", "nsuid_ph", "nsuid_kr",
     "productCode_us", "productCode_eu", "productCode_jp", "productCode_hk",
     "productCode_as", "productCode_ph", "productCode_kr",

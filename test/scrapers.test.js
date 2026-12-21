@@ -198,6 +198,36 @@ test("US merge keeps prior active_in_base sticky like the legacy append-only bas
   assert.equal(working.find((row) => row.nsuid_us === "3").active_in_base, true);
 });
 
+test("US gallery screenshots keep image public IDs and drop videos", () => {
+  const shots = us.galleryScreenshots({
+    productGallery: [
+      { publicId: "store/software/switch/1/a", resourceType: "image" },
+      { publicId: "/store/software/switch/1/video", resourceType: "video" },
+      { publicId: "store/software/switch/1/a", resourceType: "image" },
+      { publicId: "/store/software/switch/1/b", resourceType: "image" },
+    ],
+  });
+  assert.deepEqual(shots, ["store/software/switch/1/a", "store/software/switch/1/b"]);
+  assert.deepEqual(us.galleryScreenshots({}), []);
+});
+
+test("US merge refreshes screenshots and keeps the prior gallery when empty", () => {
+  const prior = [
+    { nsuid_us: "1", title: "One", screenshots: ["old/a"] },
+    { nsuid_us: "2", title: "Two", screenshots: ["old/b"] },
+  ];
+  const fetched = [
+    { nsuid_us: "1", title: "One Fresh", screenshots: ["new/a"] },
+    { nsuid_us: "2", title: "Two Fresh", screenshots: [] },
+    { nsuid_us: "3", title: "Three", screenshots: [] },
+  ];
+  const now = "2026-01-01T00:00:00.000Z";
+  const { working } = us.mergeUsRows(prior, fetched, now);
+  assert.deepEqual(working.find((row) => row.nsuid_us === "1").screenshots, ["new/a"]);
+  assert.deepEqual(working.find((row) => row.nsuid_us === "2").screenshots, ["old/b"]);
+  assert.equal(working.find((row) => row.nsuid_us === "3").screenshots, undefined);
+});
+
 test("US generic url keys are filtered", () => {
   assert.equal(us.isGenericUrlKey("switch", ""), true);
   assert.equal(us.isGenericUrlKey("abc", "https://www.nintendo.com/us/store/products/switch/"), true);

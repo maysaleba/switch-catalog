@@ -34,6 +34,21 @@ function isGenericUrlKey(urlKey, url) {
   return false;
 }
 
+// Algolia's productGallery carries the eShop gallery: `image` entries are
+// 1280x720 screenshots and `video` entries are trailers. Keep the image public
+// IDs (they resolve on the Nintendo assets CDN) so the website can show a
+// screenshot gallery without any extra scraping.
+function galleryScreenshots(hit) {
+  const gallery = Array.isArray(hit?.productGallery) ? hit.productGallery : [];
+  const ids = [];
+  for (const item of gallery) {
+    if (item?.resourceType !== "image" || !item.publicId) continue;
+    const id = String(item.publicId).replace(/^\/+/, "").trim();
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
 async function safePost(url, payload, headers, retries = 3) {
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
@@ -145,6 +160,7 @@ async function fetchUSGamesOnSale() {
       publisher: h.softwarePublisher || "",
       dlcType: h.dlcType || "",
       playerCount: h.playerCount || "",
+      screenshots: galleryScreenshots(h),
     }))
     .filter((row) => !isGenericUrlKey(row.urlKey, row.url));
 
@@ -275,6 +291,15 @@ function mergeUsRows(priorRows, fetchedRows, now) {
     merged.publisher = pick(base.publisher, merged.publisher);
     merged.dlcType = pick(base.dlcType, merged.dlcType);
     merged.playerCount = pick(base.playerCount, merged.playerCount);
+    // Keep the previous gallery when today's listing has no screenshots.
+    const screenshots =
+      Array.isArray(base.screenshots) && base.screenshots.length
+        ? base.screenshots
+        : Array.isArray(merged.screenshots) && merged.screenshots.length
+          ? merged.screenshots
+          : null;
+    if (screenshots) merged.screenshots = screenshots;
+    else delete merged.screenshots;
 
     // Legacy US treated active_in_base as sticky: the append-only base kept
     // previously-seen games active across runs. Preserve that here.
@@ -420,5 +445,6 @@ module.exports = {
   normalizeProductCode,
   resolveUSUrl,
   isGenericUrlKey,
+  galleryScreenshots,
   run,
 };
