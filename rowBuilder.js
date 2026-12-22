@@ -289,7 +289,7 @@ function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity })
     SaleEnds,
     LowestPrice: hltb.LowestPrice,
     SaleStarted,
-    description: "",
+    description: g.description ? String(g.description).trim() : "",
     Image,
     NewZealandPrice: prices?.NZ?.sale ?? "",
     URL: buildNintendoUrl(g.url),

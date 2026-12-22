@@ -82,6 +82,21 @@ test("merge matches by product code with edition disambiguation", () => {
   assert.equal(games[0].nsuid_jp, "70010000000012");
 });
 
+test("merge carries an EU description onto the US-based entry", () => {
+  const usRow = baseUs();
+  const euRow = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000021",
+    description: "Short EU hook",
+    active_in_base: true,
+  };
+  const { games } = merge.mergeCatalogs({ us: [usRow], jp: [], hk: [], eu: [euRow], as: [] });
+  assert.equal(games.length, 1);
+  assert.equal(games[0].description, "Short EU hook");
+});
+
 test("merge uses title fallback when url keys differ", () => {
   const usRow = baseUs({
     urlKey: "completely-different-us-slug",

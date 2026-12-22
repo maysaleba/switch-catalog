@@ -44,6 +44,14 @@ function normalizeTitleForSlug(text) {
     .toLowerCase();
 }
 
+// EU's listing response carries a short plain-text description
+// (`product_catalog_description_s`, with `excerpt` as fallback). Normalize
+// whitespace so the website can render it as one paragraph.
+function euDescription(doc) {
+  const raw = doc?.product_catalog_description_s || doc?.excerpt || "";
+  return String(raw).replace(/\s+/g, " ").trim();
+}
+
 function mapDoc(doc) {
   const nsuid = euKey(doc) || "";
 
@@ -80,6 +88,7 @@ function mapDoc(doc) {
         : "",
     imageSquare: doc?.image_url_sq_s || "",
     imageKey: doc?.image_url || "",
+    description: euDescription(doc),
     publisher: doc?.publisher || "",
     dlcType: doc?.type || "",
     playerCount: doc?.players_to || "",
@@ -155,6 +164,7 @@ function mergeEuRows(priorRows, fetchedRows, now) {
     merged.releaseDate = pick(base.releaseDate, merged.releaseDate);
     merged.imageSquare = pick(base.imageSquare, merged.imageSquare);
     merged.imageKey = pick(base.imageKey, merged.imageKey);
+    merged.description = pick(base.description, merged.description);
     merged.publisher = pick(base.publisher, merged.publisher);
     merged.dlcType = pick(base.dlcType, merged.dlcType);
     merged.playerCount = pick(base.playerCount, merged.playerCount);
@@ -202,4 +212,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { fetchEUGamesOnSale, mergeEuRows, euKey, mapDoc, run };
+module.exports = { fetchEUGamesOnSale, mergeEuRows, euKey, euDescription, mapDoc, run };

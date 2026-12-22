@@ -111,12 +111,21 @@ test("EU mapping builds slug, platform key, and fields", () => {
     publisher: "Pub",
     players_to: "2",
     product_code_txt: ["HACPAAAAA"],
+    product_catalog_description_s: "  A\n  short  hook  ",
   });
   assert.equal(row.nsuid_eu, "70010000000001");
   assert.equal(row.platform, "Nintendo Switch 2");
   assert.equal(row.urlKey, "game-cafe-switch-2");
   assert.equal(row.productCode_eu, "HACPAAAAA");
   assert.deepEqual(row.genres, ["Action"]);
+  assert.equal(row.description, "A short hook");
+});
+
+test("EU description falls back to excerpt and never returns null", () => {
+  assert.equal(eu.euDescription({ excerpt: "  Only excerpt " }), "Only excerpt");
+  assert.equal(eu.euDescription({ product_catalog_description_s: "Full", excerpt: "Short" }), "Full");
+  assert.equal(eu.euDescription({}), "");
+  assert.equal(eu.euDescription(null), "");
 });
 
 test("EU merge is non-destructive and tracks fresh membership", () => {
@@ -126,14 +135,15 @@ test("EU merge is non-destructive and tracks fresh membership", () => {
       title: "Prior Title",
       publisher: "Prior Pub",
       productCode_eu: "HACPAAAAA",
+      description: "Prior description",
       first_seen_at: "2025-01-01T00:00:00.000Z",
       last_seen_at: "2025-01-01T00:00:00.000Z",
       last_checked_at: "2025-01-01T00:00:00.000Z",
     },
   ];
   const fetched = [
-    { nsuid_eu: "1", title: "", publisher: "Fresh Pub", urlKey: "fresh-switch", productCode_eu: "" },
-    { nsuid_eu: "2", title: "New", urlKey: "new-switch", platform: "Nintendo Switch" },
+    { nsuid_eu: "1", title: "", publisher: "Fresh Pub", urlKey: "fresh-switch", productCode_eu: "", description: "Fresh description" },
+    { nsuid_eu: "2", title: "New", urlKey: "new-switch", platform: "Nintendo Switch", description: "New description" },
   ];
   const now = "2026-01-01T00:00:00.000Z";
   const { master, currentNsuids } = eu.mergeEuRows(prior, fetched, now);
@@ -142,6 +152,8 @@ test("EU merge is non-destructive and tracks fresh membership", () => {
   assert.equal(first.title, "Prior Title");
   assert.equal(first.publisher, "Fresh Pub");
   assert.equal(first.productCode_eu, "HACPAAAAA");
+  assert.equal(first.description, "Fresh description");
+  assert.equal(master.find((row) => row.nsuid_eu === "2").description, "New description");
   assert.equal(first.first_seen_at, "2025-01-01T00:00:00.000Z");
   assert.equal(first.last_seen_at, now);
   assert.equal(first.last_checked_at, now);

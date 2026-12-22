@@ -200,9 +200,10 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
   for (const card of sorted) {
     buckets[bucketForSlug(card.Slug, bucketCount)].push(card);
   }
-  // Screenshot galleries only belong to the detail buckets; keeping them out
-  // of the catalog, chunks, preview, and home summary keeps list payloads small.
-  const listCards = sorted.map(({ screenshots, ...card }) => card);
+  // Screenshots and descriptions only belong to the detail buckets; keeping
+  // them out of the catalog, chunks, preview, and home summary keeps list
+  // payloads small.
+  const listCards = sorted.map(({ screenshots, description, ...card }) => card);
 
   destination = path.resolve(destination);
   fs.mkdirSync(destination, { recursive: true });

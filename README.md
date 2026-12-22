@@ -74,6 +74,7 @@ node mergeCatalog.js
 To run a single group locally (same groups as the workflow): `node fetchUs.js` for `us`; `node fetchEu.js` for `eu`; `node fetchPh.js`, `node fetchJp.js`, `node fetchHk.js` for `asia`; then `node getPrices.js <all|us|eu|asia>`, `node trackLowest.js`, and `node buildWebsite.js --output output/switch-data`.
 
 - `fetchUs.js`: Algolia deals fetch + product-code enrichment (`--check-url`, `--refresh-nsuid`). The Algolia `productGallery` image entries are stored as `screenshots` (a previous gallery is kept when a fetch returns none).
+- `fetchEu.js`: EU search fetch; maps the listing's `product_catalog_description_s` (or `excerpt`) to `description`, which merge carries onto the US-based entry when the US row has none.
 - `fetchEu.js`: Nintendo EU search API.
 - `fetchJp.js`: JP listing API with Playwright bearer capture + item-page product code/platform/language enrichment (`--force`, `--concurrency`).
 - `fetchHk.js`: Playwright listing scrape + single-pass SKU/platform/language enrichment.
@@ -123,7 +124,7 @@ node verifySwitch.js --output output/switch-data
 - `popular-*.json.gz` / `new-discounts-*.json.gz` — 400-card chunks for the `/switch` list in Popular / New Discounts order; each card embeds its `LowStatuses` so the default views skip `status.json.gz`
 - `switch2-popular-*.json.gz` / `switch2-new-discounts-*.json.gz` — the same chunks restricted to Nintendo Switch 2 for `/switch-2`
 - `meta.json.gz` — `{total, switch2Total, chunkSize, cover}` used for pagination and the hero image
-- `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512; each card carries its US gallery `screenshots` (Nintendo asset URLs), kept out of the list, chunk, and home files so those stay small
+- `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512; each card carries its US gallery `screenshots` (Nintendo asset URLs) and EU listing `description`, kept out of the list, chunk, and home files so those stay small
 - `status.json.gz` — slug → `{country: low status}`
 
 `verifySwitch.js` checks the database, buckets, metadata, and chunk files against the catalog order before publishing.

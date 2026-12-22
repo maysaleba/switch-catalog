@@ -190,7 +190,7 @@ function sortKeysPretty(item) {
   }
 
   const preferred = [
-    "title", "url", "urlKey", "platform", "genres", "releaseDate", "publisher", "dlcType",
+    "title", "url", "urlKey", "platform", "genres", "description", "releaseDate", "publisher", "dlcType",
     "playerCount",
     "imageSquare", "imageSquare_us", "imageSquare_eu", "imageSquare_jp", "imageSquare_hk",
     "imageSquare_as", "imageSquare_ph", "imageSquare_kr", "imageKey", "screenshots",
@@ -436,6 +436,12 @@ function appendRegionFields(base, region, matched, { onRaise } = {}) {
   const imgSqVal = matched?.imageSquare ?? matched?.image_square ?? null;
   if (isNonEmpty(imgSqVal) && !isNonEmpty(base[imgSqKey])) {
     base[imgSqKey] = String(imgSqVal).trim();
+  }
+
+  // The US listing has no description; take the first non-empty region one
+  // (currently EU) so it carries into the merged entry.
+  if (!isNonEmpty(base.description) && isNonEmpty(matched?.description)) {
+    base.description = String(matched.description).trim();
   }
 
   if (matched && matched.active_in_base === true) {

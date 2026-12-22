@@ -125,7 +125,27 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(row.ESRBRating, "GAME");
   assert.equal(row.NumberofPlayers, "https://shope.ee/5ALD8alAHo");
   assert.equal(row.OpenCriticURL.includes("alpha-game"), true);
+  assert.equal(row.description, "");
   assert.deepEqual(row.screenshots, []);
+});
+
+test("row builder carries the merged description into the row", () => {
+  const merged = [
+    {
+      title: "Described Game",
+      urlKey: "described-game-switch",
+      platform: "Nintendo Switch",
+      description: "  A short store hook.  ",
+      active_in_base: true,
+    },
+  ];
+  const rows = rowBuilder.buildRows(
+    merged,
+    [{ key: "described-game-switch", prices: { US: price() } }],
+    { matchHltb: createHltbMatcher([]), metaMap: new Map(), replacements: new Map(), now: NOW }
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].description, "A short store hook.");
 });
 
 test("row builder turns screenshot public IDs into Nintendo asset URLs", () => {
@@ -458,6 +478,7 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
         publisher: "Pub",
         releaseDate: "2025-01-01T00:00:00.000Z",
         imageSquare: "https://img/a.jpg",
+        description: "A short store hook.",
         screenshots: ["store/software/switch/70010000000001/shot-a"],
         nsuid_us: "70010000000001",
         active_in_base: true,
@@ -538,8 +559,9 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   assert.equal(alpha.MainStory, 2);
   assert.equal(alpha.SCORE, "80");
   assert.equal(alpha.Popularity, "9");
-  // Screenshots stay in detail buckets, never in the list files.
+  // Screenshots and descriptions stay in detail buckets, never in the list files.
   assert.equal(alpha.screenshots, undefined);
+  assert.equal(alpha.description, undefined);
   const bucketFiles = fs.readdirSync(dataDir).filter((name) => /^\d+\.json\.gz$/.test(name));
   const bucketItems = bucketFiles.flatMap((name) =>
     JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dataDir, name))).toString("utf8"))
@@ -548,6 +570,8 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   assert.deepEqual(alphaBucket.screenshots, [
     "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/70010000000001/shot-a",
   ]);
+  assert.equal(alphaBucket.description, "A short store hook.");
+  assert.equal(bucketItems.find((row) => row.Slug === "beta-game-switch").description, "");
   assert.deepEqual(bucketItems.find((row) => row.Slug === "beta-game-switch").screenshots, []);
   const status = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
