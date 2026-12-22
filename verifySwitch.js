@@ -21,6 +21,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
   const dbFile = path.join(folder, "switch.sqlite");
   if (!fs.existsSync(dbFile)) failures.push(`missing ${dbFile}`);
   let count = 0;
+  let onSaleCount = null;
   if (fs.existsSync(dbFile)) {
     const db = new Database(dbFile, { readonly: true, fileMustExist: true });
     try {
@@ -34,7 +35,8 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
       else count = snapshot.count;
       const actual = db.prepare("SELECT count(*) AS n FROM games").get().n;
       if (actual !== count) failures.push(`games count ${actual} != snapshot ${count}`);
-      report.push(`ok switch.sqlite: ${actual} games`);
+      onSaleCount = db.prepare("SELECT count(*) AS n FROM games WHERE sale_started IS NOT NULL").get().n;
+      report.push(`ok switch.sqlite: ${actual} games (${onSaleCount} on sale)`);
     } finally {
       db.close();
     }
@@ -51,7 +53,13 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
   if (fs.existsSync(catalogFile)) {
     catalog = readGzipJson(catalogFile);
     if (!Array.isArray(catalog) || !catalog.length) failures.push("catalog is empty or invalid");
-    if (catalog.length !== count) failures.push(`catalog ${catalog.length} != snapshot ${count}`);
+    if (onSaleCount != null && catalog.length !== onSaleCount) {
+      failures.push(`catalog ${catalog.length} != on-sale ${onSaleCount}`);
+    }
+    const offSale = catalog.find(
+      (card) => !card?.SaleStarted || card.SaleStarted === "0000-00-00"
+    );
+    if (offSale) failures.push(`catalog contains off-sale card: ${offSale.Slug}`);
     const slugs = new Set(catalog.map((card) => card.Slug));
     if (slugs.size !== catalog.length) failures.push("catalog has duplicate slugs");
     report.push(`ok catalog.json.gz: ${catalog.length} cards`);

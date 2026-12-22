@@ -12,6 +12,7 @@ const Database = require("better-sqlite3");
 
 const { ROOT, close, dbPath } = require("./db");
 const schema = require("./schema");
+const catalogDb = require("./catalogDb");
 const pricesDb = require("./pricesDb");
 const lowestDb = require("./lowestDb");
 const referenceDb = require("./referenceDb");
@@ -23,6 +24,19 @@ const exportSwitch = require("./exportSwitch");
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+// Latest completed scraper membership per region; null when the catalog state
+// is absent (row building then falls back to cached sale dates).
+function loadMembership(folder) {
+  const catalogFile = dbPath("catalog", folder);
+  if (!fs.existsSync(catalogFile)) return null;
+  const catalog = catalogDb.openCatalog(folder);
+  try {
+    return catalogDb.getLatestMembership(catalog);
+  } finally {
+    close(catalog);
+  }
 }
 
 function compareRowsForStorage(a, b) {
@@ -93,6 +107,7 @@ function build({
   const replacements = loadSlugReplacements(replacementsPath);
   const matchHltb = createHltbMatcher(hltbRows);
   const metaMap = rowBuilder.buildMetacriticMap(metaRows, replacements);
+  const membership = loadMembership(folder);
   const sources = [];
   const rows = rowBuilder.buildRows(merged, priceCache, {
     matchHltb,
@@ -100,9 +115,13 @@ function build({
     replacements,
     popularityBySlug,
     now,
+    membership,
     sourcesOut: sources,
   });
-  if (!rows.length) throw new Error("No currently discounted games to build");
+  if (!rows.length) throw new Error("Expected at least one game to build");
+  if (!rows.some((row) => row.onSale)) {
+    throw new Error("No currently discounted games to build");
+  }
 
   // Align source entry with each built row for price export, and drop any
   // duplicate raw slug (last row wins, matching the legacy slug map).
@@ -150,6 +169,7 @@ function build({
         "INSERT INTO sale_status(slug, country, status) VALUES (?,?,?)"
       );
 
+      let insertedRows = 0;
       const write = db.transaction(() => {
         db.prepare("INSERT INTO snapshot(started, generated, count) VALUES (?,?,?)").run(
           generated,
@@ -160,6 +180,7 @@ function build({
         for (const row of rows) {
           if (!row.Slug || seenSlugs.has(row.Slug)) continue;
           seenSlugs.add(row.Slug);
+          insertedRows += 1;
           const popularity =
             row.Popularity == null || row.Popularity === "" ? null : Number(row.Popularity);
           insertGame.run({
@@ -169,11 +190,11 @@ function build({
             genre: row.genre || null,
             image: row.Image || null,
             url: row.URL || null,
-            sale_ends: row.SaleEnds || null,
-            sale_started: row.SaleStarted || null,
-            percent_off: row.PercentOff || null,
-            price: row.Price != null ? String(row.Price) : null,
-            currency: row.Currency || null,
+            sale_ends: row.onSale ? row.SaleEnds || null : null,
+            sale_started: row.onSale ? row.SaleStarted || null : null,
+            percent_off: row.onSale ? row.PercentOff || null : null,
+            price: row.onSale && row.Price != null ? String(row.Price) : null,
+            currency: row.onSale ? row.Currency || null : null,
             popularity: Number.isFinite(popularity) ? popularity : null,
             score: row.SCORE != null && String(row.SCORE) !== "" ? String(row.SCORE) : null,
             metacritic_url: row.OpenCriticURL || null,
@@ -187,7 +208,9 @@ function build({
             payload: JSON.stringify(row),
           });
 
-          const source = sourceBySlug.get(row.Slug);
+          // Price rows stay limited to on-sale games; archive pages carry
+          // metadata only.
+          const source = row.onSale ? sourceBySlug.get(row.Slug) : null;
           const prices = source ? rowBuilder.getFilteredPrices(source) : {};
           for (const [country, price] of Object.entries(prices)) {
             if (!price || typeof price !== "object") continue;
@@ -205,12 +228,12 @@ function build({
           }
         }
 
-        const slugSet = new Set(rows.map((row) => row.Slug));
+        const slugSet = new Set(rows.filter((row) => row.onSale).map((row) => row.Slug));
         for (const sale of currentSales) {
           if (!slugSet.has(sale.key)) continue;
           insertStatus.run(sale.key, sale.country, sale.status);
         }
-        return slugSet.size;
+        return insertedRows;
       });
 
       const inserted = write();
@@ -223,7 +246,8 @@ function build({
       const count = db.prepare("SELECT count(*) AS n FROM games").get().n;
       if (count !== rows.length) throw new Error("Website row count mismatch");
       const priceCount = db.prepare("SELECT count(*) AS n FROM prices").get().n;
-      console.log(`switch.sqlite: ${count} games, ${priceCount} price rows`);
+      const onSaleCount = db.prepare("SELECT count(*) AS n FROM games WHERE sale_started IS NOT NULL").get().n;
+      console.log(`switch.sqlite: ${count} games (${onSaleCount} on sale), ${priceCount} price rows`);
     } finally {
       db.close();
     }

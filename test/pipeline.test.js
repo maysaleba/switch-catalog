@@ -97,8 +97,10 @@ test("row builder filters active discounts, excluded countries, and applies form
     popularityBySlug: { "alpha-game-switch": 12 },
     now: NOW,
   });
-  assert.equal(rows.length, 1);
-  const row = rows[0];
+  // Every active entry gets a row; only discounted ones are on sale.
+  assert.equal(rows.length, 2);
+  const row = rows.find((item) => item.Slug === "alpha-game-switch");
+  assert.equal(row.onSale, true);
   assert.equal(row.Slug, "alpha-game-switch");
   assert.equal(row.Title, "Alpha Game");
   assert.equal(row.SalePrice, "25");
@@ -127,6 +129,125 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(row.OpenCriticURL.includes("alpha-game"), true);
   assert.equal(row.description, "");
   assert.deepEqual(row.screenshots, []);
+
+  // The expired game keeps its metadata page with no price fields.
+  const expired = rows.find((item) => item.Slug === "expired-game-switch");
+  assert.ok(expired);
+  assert.equal(expired.onSale, false);
+  assert.equal(expired.Title, "Expired Game");
+  assert.equal(expired.SaleStarted, rowBuilder.NO_SALE_START);
+  assert.equal(expired.SaleEnds, "");
+  assert.equal(expired.SalePrice, "");
+  assert.equal(expired.PercentOff, "");
+  assert.equal(expired.Price, "");
+  assert.equal(expired.Currency, "");
+  assert.equal(expired.CanadaPrice, "");
+});
+
+test("row builder requires latest scraper membership for an active sale", () => {
+  const merged = [
+    {
+      title: "Listed Game",
+      urlKey: "listed-game-switch",
+      platform: "Nintendo Switch",
+      nsuid_us: "70010000000001",
+      nsuid_eu: "70010000000051",
+      active_in_base: true,
+    },
+    {
+      title: "Dropped Game",
+      urlKey: "dropped-game-switch",
+      platform: "Nintendo Switch",
+      nsuid_us: "70010000000002",
+      active_in_base: true,
+    },
+  ];
+  const priceCache = [
+    { key: "listed-game-switch", prices: { US: price(), JP: price({ sale_currency: "JPY" }) } },
+    { key: "dropped-game-switch", prices: { US: price() } },
+  ];
+  const membership = {
+    us: new Set(["70010000000001"]),
+    jp: new Set(),
+  };
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb: createHltbMatcher([]),
+    metaMap: new Map(),
+    replacements: new Map(),
+    now: NOW,
+    membership,
+  });
+  const listed = rows.find((r) => r.Slug === "listed-game-switch");
+  const dropped = rows.find((r) => r.Slug === "dropped-game-switch");
+  assert.equal(listed.onSale, true);
+  assert.equal(listed.SalePrice, "50");
+  // US membership confirmed the sale; JP is not part of the JP membership.
+  assert.equal(listed.SaleEnds, "2026-12-31");
+  // Still has a future sale_end date, but the US scraper no longer lists it.
+  assert.equal(dropped.onSale, false);
+  assert.equal(dropped.SaleStarted, rowBuilder.NO_SALE_START);
+  assert.equal(dropped.SalePrice, "");
+  assert.equal(dropped.Price, "");
+});
+
+test("row builder computes SaleEnds only from membership-confirmed regions", () => {
+  const merged = [
+    {
+      title: "Two Region Game",
+      urlKey: "two-region-switch",
+      platform: "Nintendo Switch",
+      nsuid_us: "70010000000001",
+      nsuid_eu: "70010000000051",
+      active_in_base: true,
+    },
+  ];
+  const priceCache = [
+    {
+      key: "two-region-switch",
+      prices: {
+        US: price({
+          regular: "40",
+          sale: "20",
+          sale_start: "2026-12-10T00:00:00Z",
+          sale_end: "2027-01-10T00:00:00Z",
+        }),
+        CA: price({
+          regular: "50",
+          sale: "25",
+          sale_currency: "CAD",
+          sale_start: "2026-12-10T00:00:00Z",
+          sale_end: "2027-01-10T00:00:00Z",
+        }),
+        AU: price({
+          regular: "60",
+          sale: "15",
+          sale_currency: "AUD",
+          sale_start: "2026-12-01T00:00:00Z",
+          sale_end: "2026-12-20T00:00:00Z",
+        }),
+      },
+    },
+  ];
+  // EU membership is empty: AU's stale 2026-12-20 end must be ignored.
+  const membership = {
+    us: new Set(["70010000000001"]),
+    eu: new Set(),
+  };
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb: createHltbMatcher([]),
+    metaMap: new Map(),
+    replacements: new Map(),
+    now: NOW,
+    membership,
+  });
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.onSale, true);
+  assert.equal(row.SaleEnds, "2027-01-10");
+  assert.equal(row.SaleStarted, "2026-12-10");
+  assert.equal(row.CanadaPrice, "25");
+  // AU is not on sale: regular price instead of the expired sale price.
+  assert.equal(row.AustraliaPrice, "60");
 });
 
 test("row builder carries the merged description into the row", () => {
@@ -495,6 +616,19 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
         nsuid_us: "70010000000002",
         active_in_base: true,
       },
+      {
+        title: "Gamma Game",
+        urlKey: "gamma-game-switch",
+        platform: "Nintendo Switch",
+        url: "/gamma-game",
+        genres: ["Racing"],
+        publisher: "Pub",
+        releaseDate: "2025-03-01T00:00:00.000Z",
+        imageSquare: "https://img/c.jpg",
+        description: "Archived game without a current discount.",
+        nsuid_us: "70010000000003",
+        active_in_base: true,
+      },
     ])
   );
 
@@ -545,9 +679,10 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   close(conn);
 
   const built = buildWebsite.build({ folder, entriesPath, now: NOW });
-  assert.equal(built.count, 2);
+  assert.equal(built.count, 3);
   const exported = exportSwitch.exportData(built.output, dataDir);
-  assert.equal(exported.count, 2);
+  assert.equal(exported.count, 3);
+  assert.equal(exported.onSaleCount, 2);
   const verified = verifySwitch.verify({ folder, dataDir });
   assert.deepEqual(verified.failures, []);
 
@@ -566,17 +701,32 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   const bucketItems = bucketFiles.flatMap((name) =>
     JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dataDir, name))).toString("utf8"))
   );
+  assert.equal(bucketItems.length, 3);
   const alphaBucket = bucketItems.find((row) => row.Slug === "alpha-game-switch");
   assert.deepEqual(alphaBucket.screenshots, [
     "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/70010000000001/shot-a",
   ]);
   assert.equal(alphaBucket.description, "A short store hook.");
+  assert.equal(alphaBucket.onSale, true);
   assert.equal(bucketItems.find((row) => row.Slug === "beta-game-switch").description, "");
   assert.deepEqual(bucketItems.find((row) => row.Slug === "beta-game-switch").screenshots, []);
+  // Off-sale games live only in the detail buckets with the no-deal sentinel.
+  assert.equal(catalog.some((row) => row.Slug === "gamma-game-switch"), false);
+  const gammaBucket = bucketItems.find((row) => row.Slug === "gamma-game-switch");
+  assert.ok(gammaBucket);
+  assert.equal(gammaBucket.onSale, false);
+  assert.equal(gammaBucket.SaleStarted, rowBuilder.NO_SALE_START);
+  assert.equal(gammaBucket.SaleEnds, "");
+  assert.equal(gammaBucket.SalePrice, "");
+  assert.equal(gammaBucket.Price, "");
+  assert.equal(gammaBucket.description, "Archived game without a current discount.");
+  assert.deepEqual(gammaBucket.screenshots, []);
   const status = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
   );
   assert.equal(status["alpha-game-switch"].US, "matches_low");
+  assert.deepEqual(Object.keys(status), ["alpha-game-switch"]);
+  assert.equal(status["gamma-game-switch"], undefined);
 
   const meta = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "meta.json.gz"))).toString("utf8")

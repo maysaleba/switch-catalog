@@ -177,6 +177,34 @@ function latestCompleteRun(db, region) {
     .get(region);
 }
 
+function normalizeMembershipNsuid(region, value) {
+  let nsuid = String(value ?? "").trim();
+  if (region === "jp" && nsuid.startsWith("D")) nsuid = nsuid.slice(1);
+  return nsuid;
+}
+
+/**
+ * NSUIDs the latest completed scraper run determined to be on sale per region
+ * (`last_run_id` membership with `on_sale = 1`). The website build uses this
+ * instead of cached `sale_end` dates so a game stops showing prices as soon as
+ * the scraper no longer lists it, even if the announced date has not passed.
+ */
+function getLatestMembership(db) {
+  const membership = {};
+  for (const region of REGIONS) {
+    const latest = latestCompleteRun(db, region);
+    if (!latest) continue;
+    const rows = db
+      .prepare("SELECT nsuid FROM listings WHERE region=? AND last_run_id=? AND on_sale=1")
+      .all(region, latest.id);
+    if (!rows.length) continue;
+    membership[region] = new Set(
+      rows.map((row) => normalizeMembershipNsuid(region, row.nsuid))
+    );
+  }
+  return membership;
+}
+
 /** Return the region's master records in their original ordering. */
 function getRegionRecords(db, region, { currentOnly = false } = {}) {
   if (currentOnly) {
@@ -266,6 +294,8 @@ module.exports = {
   getListing,
   getRegionRecords,
   latestCompleteRun,
+  getLatestMembership,
+  normalizeMembershipNsuid,
   countListings,
   saveCheckpoint,
   getCheckpoint,

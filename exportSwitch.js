@@ -83,6 +83,14 @@ function isDealCard(card) {
   return card?.SaleStarted !== "0000-00-00";
 }
 
+// Cards built by rowBuilder carry an explicit onSale flag; older exports only
+// had deal cards, so fall back to the SaleStarted check when it is missing.
+function isOnSaleCard(card) {
+  if (card?.onSale === true) return true;
+  if (card?.onSale === false) return false;
+  return Boolean(card?.SaleStarted) && isDealCard(card);
+}
+
 function platformMatches(card, route) {
   return String(card?.platform || "").toLowerCase().includes(route);
 }
@@ -200,10 +208,11 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
   for (const card of sorted) {
     buckets[bucketForSlug(card.Slug, bucketCount)].push(card);
   }
-  // Screenshots and descriptions only belong to the detail buckets; keeping
-  // them out of the catalog, chunks, preview, and home summary keeps list
-  // payloads small.
-  const listCards = sorted.map(({ screenshots, description, ...card }) => card);
+  // List files stay deals-only: the default no-deal pages live in the detail
+  // buckets. Screenshots, descriptions, and the onSale flag are bucket-only so
+  // list payloads stay small.
+  const onSaleCards = sorted.filter(isOnSaleCard);
+  const listCards = onSaleCards.map(({ screenshots, description, onSale, ...card }) => card);
 
   destination = path.resolve(destination);
   fs.mkdirSync(destination, { recursive: true });
@@ -231,12 +240,12 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
     }
     const total = catalogBytes + firstBytes + homeBytes + sizes.reduce((sum, size) => sum + size, 0);
     console.log(
-      `${sorted.length} games. catalog=${catalogBytes} first=${firstBytes} home=${homeBytes} ` +
+      `${sorted.length} games (${onSaleCards.length} on sale). catalog=${catalogBytes} first=${firstBytes} home=${homeBytes} ` +
         `chunks=${lists.files.size} (${chunkBytes} bytes) meta=${metaBytes} ` +
         `median=${sizes.slice().sort((a, b) => a - b)[Math.floor(bucketCount / 2)]} max=${Math.max(...sizes)} ` +
         `total=${total} bytes`
     );
-    return { count: sorted.length, catalogBytes, firstBytes, homeBytes, chunkBytes, metaBytes, total, buckets: bucketCount };
+    return { count: sorted.length, onSaleCount: onSaleCards.length, catalogBytes, firstBytes, homeBytes, chunkBytes, metaBytes, total, buckets: bucketCount };
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -276,6 +285,8 @@ module.exports = {
   HOME_PREVIEW_COUNT,
   CHUNK_SIZE,
   bucketForSlug,
+  isDealCard,
+  isOnSaleCard,
   scoreValue,
   popularityValue,
   sortStorage,

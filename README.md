@@ -116,18 +116,20 @@ node buildWebsite.js --output output/switch-data
 node verifySwitch.js --output output/switch-data
 ```
 
-`buildWebsite.js` builds `.switch-catalog/switch.sqlite` atomically from `output/merged_enriched.json` plus the price, lowest/status, HLTB, Metacritic, and popularity databases. It validates integrity, foreign keys, and row counts before replacing the database, then exports:
+`buildWebsite.js` builds `.switch-catalog/switch.sqlite` atomically from `output/merged_enriched.json` plus the price, lowest/status, HLTB, Metacritic, and popularity databases. It validates integrity, foreign keys, and row counts before replacing the database, then exports.
 
-- `catalog.json.gz` — all current sale cards
+Every active entry becomes a game page: the **no-deal state is the default** and only games the latest scraper runs still list as on sale carry prices. A game is on sale when its cached price is currently discounted **and** its NSUID is in the latest completed run's `on_sale` membership for that region (`catalogDb.getLatestMembership`). `SaleEnds`/`SaleStarted`/`PercentOff` are computed from those membership-confirmed active prices only, so early-ended sales drop prices immediately and expired regional windows are ignored. Off-sale cards keep `SaleStarted: "0000-00-00"`, empty price fields, and `onSale: false`.
+
+- `catalog.json.gz` — all current sale cards (on-sale only; list payloads stay deals-only)
 - `first.json.gz` — 40-card preview ordered by popularity then score
 - `home.json.gz` — compact home page summary: `{count, trending, new}` (6 cards each) so the home page does not need the full catalog
 - `popular-*.json.gz` / `new-discounts-*.json.gz` — 400-card chunks for the `/switch` list in Popular / New Discounts order; each card embeds its `LowStatuses` so the default views skip `status.json.gz`
 - `switch2-popular-*.json.gz` / `switch2-new-discounts-*.json.gz` — the same chunks restricted to Nintendo Switch 2 for `/switch-2`
 - `meta.json.gz` — `{total, switch2Total, chunkSize, cover}` used for pagination and the hero image
-- `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512; each card carries its US gallery `screenshots` (Nintendo asset URLs) and EU listing `description`, kept out of the list, chunk, and home files so those stay small
-- `status.json.gz` — slug → `{country: low status}`
+- `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512, holding **every** game (on sale and off sale). Each card carries its US gallery `screenshots` (Nintendo asset URLs), EU listing `description`, and `onSale` flag, all kept out of the list, chunk, and home files so those stay small
+- `status.json.gz` — slug → `{country: low status}` (on-sale slugs)
 
-`verifySwitch.js` checks the database, buckets, metadata, and chunk files against the catalog order before publishing.
+`verifySwitch.js` checks the database, that the catalog is on-sale only, and the bucket total against the archive count before publishing.
 
 ## GitHub Actions workflow
 

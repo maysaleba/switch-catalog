@@ -258,13 +258,80 @@ function buildMetacriticMap(rows, replacements) {
 
 const EMPTY_HLTB = { MainStory: "", MainExtra: "", Completionist: "", LowestPrice: "" };
 
-function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity }) {
+const COUNTRY_REGION = {
+  US: "us", MX: "us", BR: "us", CA: "us", AR: "us",
+  AU: "eu", NZ: "eu", NO: "eu", PL: "eu", CH: "eu",
+  JP: "jp", KR: "kr", HK: "hk", PH: "as",
+};
+
+const REGION_NSUID_FIELDS = {
+  us: ["nsuid_us"],
+  eu: ["nsuid_eu"],
+  jp: ["nsuid_jp"],
+  hk: ["nsuid_hk"],
+  as: ["nsuid_as", "nsuid_ph"],
+  kr: ["nsuid_kr"],
+};
+
+// Legacy "no sale" sentinel: keeps the card out of the deal lists
+// (exportSwitch.isDealCard) and shows the default no-deal state on the site.
+const NO_SALE_START = "0000-00-00";
+
+function regionNsuid(entry, region) {
+  for (const field of REGION_NSUID_FIELDS[region] || []) {
+    const value = entry?.[field];
+    if (value != null && String(value).trim() !== "") {
+      let nsuid = String(value).trim();
+      if (region === "jp") nsuid = nsuid.replace(/^D/i, "");
+      return nsuid;
+    }
+  }
+  return "";
+}
+
+/**
+ * Whether the latest scraper run listed the game as on sale in a region.
+ * Returns null when there is no membership information for that region, so
+ * callers can fall back to the cached sale dates.
+ */
+function regionOnSale(entry, region, membership) {
+  if (!membership) return null;
+  const set = membership[region];
+  if (!set) return null;
+  const nsuid = regionNsuid(entry, region);
+  return Boolean(nsuid) && set.has(nsuid);
+}
+
+function isCountryOnSale(entry, country, price, now, membership) {
+  if (!isCurrentlyDiscounted(price, now)) return false;
+  const region = COUNTRY_REGION[country];
+  if (!region) return true;
+  const listed = regionOnSale(entry, region, membership);
+  return listed == null ? true : listed;
+}
+
+function buildRowFromSource(g, {
+  matchHltb,
+  metaMap,
+  replacements,
+  popularity,
+  now = new Date(),
+  membership = null,
+} = {}) {
   const rawSlug = (g.urlKey || "").trim();
   const prices = getFilteredPrices(g);
 
+  // On-sale countries: cached discount still active AND (when membership data
+  // exists) the latest scraper run still lists the game for that region.
+  const activePrices = {};
+  for (const [country, p] of Object.entries(prices)) {
+    if (isCountryOnSale(g, country, p, now, membership)) activePrices[country] = p;
+  }
+  const onSale = Object.keys(activePrices).length > 0;
+
   const saleEnds = [];
   const saleStarts = [];
-  for (const [, p] of Object.entries(prices)) {
+  for (const [, p] of Object.entries(activePrices)) {
     if (p?.sale_end) saleEnds.push(dayjs(p.sale_end));
     if (p?.sale_start) saleStarts.push(dayjs(p.sale_start));
   }
@@ -274,60 +341,71 @@ function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity })
   const SaleStarted = saleStarts.length
     ? dayjs(Math.max(...saleStarts)).utc().format("YYYY-MM-DD")
     : "";
-  const salePriceUS = prices?.US?.sale ?? "";
-  const PercentOff = computeMaxPercentOffAcrossRegions(prices);
+  const salePriceUS = activePrices.US?.sale ?? "";
+  const PercentOff = onSale ? computeMaxPercentOffAcrossRegions(activePrices) : "";
   const hltb = matchHltb ? matchHltb(g.title || "") : EMPTY_HLTB;
   const Image = buildImageUrl(g);
   const MexPrice = buildMexPrice(g);
   const Screenshots = buildScreenshotUrls(g);
-  const regularPick = pickRegular(prices);
+  const regularPick = onSale ? pickRegular(prices) : { value: "", currency: "" };
   const metaSlug = normalizeForMetacritic(applySlugReplacements(rawSlug, replacements));
 
+  // Region price display: the active sale price where the game is on sale,
+  // otherwise the regular price (never a stale/expired sale price). Off-sale
+  // pages carry no price fields at all.
+  const regionPrice = (country) => {
+    if (!onSale) return "";
+    const p = prices?.[country];
+    if (!p) return "";
+    if (activePrices[country]) return p.sale ?? p.regular ?? "";
+    return p.regular ?? "";
+  };
+
   const row = {
-    CanadaPrice: prices?.CA?.sale ?? "",
+    CanadaPrice: regionPrice("CA"),
     SCORE: "",
     SaleEnds,
     LowestPrice: hltb.LowestPrice,
-    SaleStarted,
+    SaleStarted: onSale ? SaleStarted : NO_SALE_START,
     description: g.description ? String(g.description).trim() : "",
     Image,
-    NewZealandPrice: prices?.NZ?.sale ?? "",
+    NewZealandPrice: regionPrice("NZ"),
     URL: buildNintendoUrl(g.url),
     platform: g.platform || "",
     MainStory: hltb.MainStory,
     Trailer: "",
-    PeruPrice: prices?.PE?.sale ?? "",
+    PeruPrice: regionPrice("PE"),
     PercentOff,
     Completionist: hltb.Completionist,
     genre: Array.isArray(g.genres) ? g.genres.join(", ") : g.genre || "",
-    ArgentinaPrice: prices?.AR?.sale ?? "",
-    AustraliaPrice: prices?.AU?.sale ?? "",
+    ArgentinaPrice: regionPrice("AR"),
+    AustraliaPrice: regionPrice("AU"),
     MexPrice,
-    ColombiaPrice: prices?.CO?.sale ?? "",
-    SouthafricaPrice: prices?.ZA?.sale ?? "",
-    BrazilPrice: prices?.BR?.sale ?? "",
+    ColombiaPrice: regionPrice("CO"),
+    SouthafricaPrice: regionPrice("ZA"),
+    BrazilPrice: regionPrice("BR"),
     OpenCriticURL: "",
     Title: g.title || "",
     ESRBRating: g.dlcType || "",
     Publisher: g.publisher || "",
     ReleaseDate: g.releaseDate || "",
     Slug: rawSlug,
-    PolandPrice: prices?.PL?.sale ?? "",
+    PolandPrice: regionPrice("PL"),
     NumberofPlayers: "https://shope.ee/5ALD8alAHo",
-    NorwayPrice: prices?.NO?.sale ?? "",
+    NorwayPrice: regionPrice("NO"),
     Price: regularPick.value,
     Currency: regularPick.currency,
-    MexicoPrice: prices?.MX?.sale ?? "",
+    MexicoPrice: regionPrice("MX"),
     MainExtra: hltb.MainExtra,
     SalePrice: salePriceUS,
     Popularity: popularity ?? null,
     screenshots: Screenshots,
+    onSale,
   };
 
   for (const [code, label] of Object.entries(REGION_KEY_MAP)) {
     if (label === "SalePrice") continue;
-    const p = prices?.[code];
-    row[label] = p?.sale ?? p?.regular ?? row[label] ?? "";
+    row[label] = regionPrice(code);
   }
   ensureAllRegionKeys(row);
 
@@ -342,8 +420,9 @@ function buildRowFromSource(g, { matchHltb, metaMap, replacements, popularity })
 
 /**
  * Build website rows from merged entries and price/reference data.
- * Mirrors sync_build_csvjson.js: only active entries with a current discount
- * in an included region, deduplicated by match slug (last entry wins).
+ * Every active entry gets a row (the default "no deal" page); rows currently
+ * on sale carry prices, the rest only metadata. Deduplicated by match slug
+ * (last entry wins).
  */
 function buildRows(merged, priceCache, {
   matchHltb,
@@ -351,6 +430,7 @@ function buildRows(merged, priceCache, {
   replacements,
   popularityBySlug,
   now = new Date(),
+  membership = null,
   sourcesOut = null,
 } = {}) {
   const attached = attachPricesFromCache(
@@ -361,8 +441,6 @@ function buildRows(merged, priceCache, {
   const sourceBySlug = new Map();
   for (const g of attached) {
     if (g.active_in_base !== true) continue;
-    const prices = getFilteredPrices(g);
-    if (!Object.values(prices).some((p) => isCurrentlyDiscounted(p, now))) continue;
     const rawSlug = (g.urlKey || "").trim();
     const matchSlug = applySlugReplacements(rawSlug, replacements);
     if (matchSlug) sourceBySlug.set(matchSlug, g);
@@ -377,6 +455,8 @@ function buildRows(merged, priceCache, {
         metaMap,
         replacements,
         popularity: popularity == null ? null : String(popularity),
+        now,
+        membership,
       })
     );
     if (sourcesOut) sourcesOut.push(g);
@@ -402,6 +482,12 @@ module.exports = {
   buildImageUrl,
   buildMexPrice,
   buildScreenshotUrls,
+  regionNsuid,
+  regionOnSale,
+  isCountryOnSale,
+  COUNTRY_REGION,
+  REGION_NSUID_FIELDS,
+  NO_SALE_START,
   pickRegular,
   ensureAllRegionKeys,
   buildMetacriticMap,
