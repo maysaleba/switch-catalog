@@ -109,6 +109,38 @@ node popularity.js                          # uses GCP_SERVICE_ACCOUNT_JSON, GA_
 - `importReference.js` replaces `hltb.sqlite` / `metacritic.sqlite` from `hltb.json` and `metacritic_switch.csv` at the repository root (override with `--hltb` / `--metacritic`), preserving source row order for tie-breaking.
 - `popularity.js` fetches GA4 views for Switch game pages (last URL segment) and caches them in `popularity.sqlite` with a fetch timestamp; consumers ignore a cache older than 24 hours.
 
+## Sale-count probes
+
+```powershell
+node probeTotals.js                 # probe eu/us/as/jp/hk, save baseline to catalog.sqlite
+node probeTotals.js --skip-browser  # skip the JP Playwright probe (eu/us/as only)
+node probeTotals.js --no-save       # dry run; do not update the baseline
+node probeTotals.js --only eu,us    # limit regions; add --json for machine output
+```
+
+`probeTotals.js` checks whether a region's sale set changed without running the scrapers. Each region's cheap sale-only signal is compared against the `probe_totals` table in `catalog.sqlite` (so the baseline travels with the encrypted state):
+
+| Region | Signal | Notes |
+|---|---|---|
+| `eu` | Solr `response.numFound` with `price_has_discount_b:true`, `rows=0` | `fetchEu.js` still queries `price_has_discount_b:*`, which also matches `false`, so its numFound is the full catalog; the probe uses `:true` |
+| `us` | Algolia `nbHits` with the Deals filter, `hitsPerPage=0` | two indices are not queried; one POST |
+| `as` | PH API `result.facet_fields.sale_flg` entry `"1"` with `limit=1` | `result.total` is the full PH catalog |
+| `jp` | `pagingInfo.totalCount` from one Playwright load of the JP listing page | needs Chromium; `--skip-browser` skips it |
+| `hk` | none | HTML listing exposes no count; reported as skipped |
+
+The script prints `changed=... unchanged=... skipped=...` (or a JSON summary) and exits 0 even when totals change; the caller decides whether to dispatch the full refresh.
+
+Every saved probe also appends a row to `probe_history` in `catalog.sqlite` **only when the count actually changed** for a region that already had a baseline (the first observation just seeds `probe_totals`). Each row stores `region`, the new `count`, `previous_count`, `source`, and `checked_at`:
+
+```powershell
+node probeTotals.js --history            # newest-first change log
+node probeTotals.js --history us         # one region only
+node probeTotals.js --history --limit 10
+node probeTotals.js --history --json
+```
+
+Output looks like `2026-12-26T03:30:12.345Z  us  9985 -> 10010 (+25)  us:algolia#nbHits`. The history lives inside the encrypted state snapshot alongside the baselines.
+
 ## Website build and static export
 
 ```powershell
@@ -142,7 +174,27 @@ Every active entry becomes a game page: the **no-deal state is the default** and
 | `eu` | EU | AU, NZ, NO, PL, CH |
 | `asia` | PH, JP, HK | JP, KR, HK, PH |
 
-Unselected regions keep their existing catalog and cached prices from the restored state; merge, lowest tracking, reference import, popularity, build, export, and backup still run for the whole dataset. Playwright Chromium is only installed for `all` and `asia`.
+It also accepts a `probe_first` boolean input (default `false`). When `true`, the run restores state, runs `probeTotals.js --json`, and only proceeds to the scrapers, pricing, build, state backup, and Pages deploy when at least one region's sale count changed. If nothing changed, the job finishes green after the probe without touching state or publishing.
+
+In probe mode the changed regions decide the scope; the `price_group` input is ignored. A change in `us` runs only `fetchUs.js` and `getPrices.js us`; a change in `eu` runs only `fetchEu.js` and `getPrices.js eu`; a change in `as`, `jp`, or `hk` runs the matching PH/JP/HK scraper(s) and `getPrices.js asia`. Merge, lowest tracking, reference import, popularity, build/export, backup, and deploy still run for the whole dataset (unchanged regions keep their prior data and cached prices). A refresh run follows up with a post-scrape `probeTotals.js` so the stored baseline reflects the state that was actually published. Playwright Chromium is installed for `all`, `asia`, or any `probe_first` run (the JP probe uses it).
+
+### External cron (cron-job.org)
+
+External cron services can only send an HTTP request; they cannot branch on the result. So point the cron job at the workflow dispatch API and let the `probe_first` gate make the decision:
+
+- URL: `https://api.github.com/repos/maysaleba/switch-catalog/actions/workflows/publish-data.yml/dispatches`
+- Method: `POST`
+- Headers: `Authorization: Bearer <PAT>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `Content-Type: application/json`
+- Body: `{"ref":"main","inputs":{"probe_first":"true"}}` (in probe mode the changed probe regions pick the scrapers and price groups; `price_group` is ignored)
+- Expected status: `204`
+
+The PAT is a fine-grained token scoped to `switch-catalog` with **Actions: Read and write** (a classic token needs `repo` and `workflow`). Keep it in the cron-job.org custom header, not in the repository. On unchanged runs the workflow only installs dependencies/Chromium, restores state, and probes; the expensive scraping and publishing steps are skipped. Runs are serialized by the `switch-data-pages` concurrency group, so a cron tick that overlaps an in-flight run queues behind it.
+
+Manual runs from the Actions UI (or an API call without `probe_first`) always run the full refresh.
+
+### Overlapping runs
+
+All triggers (probe cron, scheduled `price_group` crons, manual runs) share the workflow-level `switch-data-pages` concurrency group with `cancel-in-progress: false`, so they never run at the same time. A trigger that arrives while another run is active becomes pending and starts when the active run finishes, restoring that run's saved state — so a probe-first run queued behind a scheduled scrape sees the fresh baseline and exits as "unchanged" instead of re-scraping. Note that GitHub keeps only one pending run per group: if a third trigger arrives before the pending one starts, the pending run is canceled (the active run is not). Keep cron intervals longer than the slowest full refresh (up to 180 minutes) and avoid stacking probe + scheduled triggers in the same minute.
 
 1. Runs `npm test`, restores the latest encrypted state asset from the draft release identified by the `STATE_RELEASE_ID` repository variable (decrypted with `SWITCH_STATE_KEY`), and installs Playwright Chromium when needed.
 2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (imports the repository's `hltb.json` and `metacritic_switch.csv`), and `popularity.js`.

@@ -8,6 +8,10 @@ on:
         type: choice
         default: all
         options: [all, us, eu, asia]
+      probe_first:
+        description: 'Probe sale counts first and skip the full refresh when nothing changed'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -22,6 +26,10 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: write
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      changed: ${{ steps.probe.outputs.changed }}
+      scrapers: ${{ steps.scope.outputs.scrapers }}
     env:
       RELEASE_ID: ${{ vars.STATE_RELEASE_ID }}
     steps:
@@ -50,9 +58,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=dev
 
-      # Only JP and HK fetches use a browser.
+      # JP and HK fetches use a browser; the JP probe needs it too.
       - name: Install Playwright Chromium
-        if: ${{ env.GROUP == 'asia' || env.GROUP == 'all' }}
+        if: ${{ inputs.probe_first || env.GROUP == 'asia' || env.GROUP == 'all' }}
         run: npx playwright install chromium --with-deps
 
       - name: Run tests
@@ -70,7 +78,81 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/previous.enc"
           node catalogState.js restore "$RUNNER_TEMP/previous.enc"
 
+      - name: Probe sale counts
+        id: probe
+        if: ${{ inputs.probe_first }}
+        run: |
+          set -euo pipefail
+          node probeTotals.js --json > "$RUNNER_TEMP/probe.json"
+          cat "$RUNNER_TEMP/probe.json"
+          changed=$(jq -r '[.changed[].region] | join(",")' "$RUNNER_TEMP/probe.json")
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "Recent sale-count changes:"
+          node probeTotals.js --history --limit 10 || true
+
+      - name: Decide whether to refresh
+        id: gate
+        env:
+          PROBE_FIRST: ${{ inputs.probe_first }}
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          if [ "$PROBE_FIRST" != "true" ]; then
+            echo "probe_first=false; running price_group=$GROUP"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$CHANGED" ]; then
+            echo "Sale counts changed: $CHANGED; running refresh for changed regions"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No sale-count changes; skipping refresh"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select changed regions
+        id: scope
+        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
+        env:
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          set -euo pipefail
+          scraper_for() {
+            case "$1" in
+              us) echo "fetchUs.js" ;;
+              eu) echo "fetchEu.js" ;;
+              as) echo "fetchPh.js" ;;
+              jp) echo "fetchJp.js" ;;
+              hk) echo "fetchHk.js" ;;
+            esac
+          }
+          group_for() {
+            case "$1" in
+              us) echo "us" ;;
+              eu) echo "eu" ;;
+              as|jp|hk) echo "asia" ;;
+            esac
+          }
+          scrapers=""
+          groups=""
+          IFS=',' read -ra regions <<< "$CHANGED"
+          for region in "${regions[@]}"; do
+            [ -n "$region" ] || continue
+            scraper=$(scraper_for "$region")
+            group=$(group_for "$region")
+            [ -n "$scraper" ] || continue
+            case " $scrapers " in *" $scraper "*) ;; *) scrapers="$scrapers $scraper" ;; esac
+            case " $groups " in *" $group "*) ;; *) groups="$groups $group" ;; esac
+          done
+          scrapers="${scrapers# }"
+          groups="${groups# }"
+          test -n "$scrapers"
+          echo "Affected scrapers: $scrapers"
+          echo "Affected price groups: $groups"
+          echo "RUN_SCRIPTS=$scrapers" >> "$GITHUB_ENV"
+          echo "PRICE_GROUPS=$groups" >> "$GITHUB_ENV"
+          echo "scrapers=$scrapers" >> "$GITHUB_OUTPUT"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+
       - name: Collect regional catalogs
+        if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
         run: |
           set -uo pipefail
@@ -81,12 +163,16 @@ jobs:
             node "$script" >"$log" 2>&1 &
             pids+=("$!:$script:$log")
           }
-          if [ "$GROUP" = all ] || [ "$GROUP" = eu ]; then run_region fetchEu.js; fi
-          if [ "$GROUP" = all ] || [ "$GROUP" = us ]; then run_region fetchUs.js; fi
-          if [ "$GROUP" = all ] || [ "$GROUP" = asia ]; then
-            run_region fetchPh.js
-            run_region fetchJp.js
-            run_region fetchHk.js
+          if [ -n "${RUN_SCRIPTS:-}" ]; then
+            for script in $RUN_SCRIPTS; do run_region "$script"; done
+          else
+            if [ "$GROUP" = all ] || [ "$GROUP" = eu ]; then run_region fetchEu.js; fi
+            if [ "$GROUP" = all ] || [ "$GROUP" = us ]; then run_region fetchUs.js; fi
+            if [ "$GROUP" = all ] || [ "$GROUP" = asia ]; then
+              run_region fetchPh.js
+              run_region fetchJp.js
+              run_region fetchHk.js
+            fi
           fi
 
           failed=0
@@ -103,31 +189,67 @@ jobs:
           exit "$failed"
 
       - name: Merge catalogs
+        if: ${{ steps.gate.outputs.run == 'true' }}
         run: node mergeCatalog.js
 
       - name: Fetch regional prices
+        if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
-        run: node getPrices.js "${GROUP:-all}"
+        run: |
+          groups="${PRICE_GROUPS:-${GROUP:-all}}"
+          for group in $groups; do
+            echo "Fetching prices for group: $group"
+            node getPrices.js "$group"
+          done
 
       - name: Track lowest prices
+        if: ${{ steps.gate.outputs.run == 'true' }}
         run: node trackLowest.js
 
       - name: Import reference datasets
+        if: ${{ steps.gate.outputs.run == 'true' }}
         run: node importReference.js
 
       - name: Update Switch popularity
+        if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
         run: timeout 120 node popularity.js || echo "::warning::Using recent GA cache"
 
       - name: Generate and verify public data
+        if: ${{ steps.gate.outputs.run == 'true' }}
         run: |
           node buildWebsite.js --output output/switch-data
           node verifySwitch.js --output output/switch-data
           mkdir -p _site/switch-data
           cp output/switch-data/*.json.gz _site/switch-data/
 
+      - name: Refresh probe baseline after refresh
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        continue-on-error: true
+        env:
+          PROBE_FIRST: ${{ inputs.probe_first }}
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          if [ "$PROBE_FIRST" = "true" ]; then
+            node probeTotals.js --only "$CHANGED"
+            exit 0
+          fi
+          case "$GROUP" in
+            all) regions="eu,us,as,jp,hk" ;;
+            us) regions="us" ;;
+            eu) regions="eu" ;;
+            asia) regions="as,jp,hk" ;;
+            *) regions="eu,us,as,jp,hk" ;;
+          esac
+          if [ "$GROUP" = "asia" ] || [ "$GROUP" = "all" ]; then
+            node probeTotals.js --only "$regions"
+          else
+            node probeTotals.js --only "$regions" --skip-browser
+          fi
+
       - name: Back up state and retain seed plus seven recent snapshots
+        if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SWITCH_STATE_KEY: ${{ secrets.SWITCH_STATE_KEY }}
@@ -146,11 +268,13 @@ jobs:
           done < "$RUNNER_TEMP/old"
 
       - uses: actions/upload-pages-artifact@v4
+        if: ${{ steps.gate.outputs.run == 'true' }}
         with:
           path: _site
 
   publish:
     needs: collect
+    if: ${{ needs.collect.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write

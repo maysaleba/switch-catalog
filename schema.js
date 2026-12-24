@@ -41,6 +41,23 @@ CREATE TABLE IF NOT EXISTS checkpoint(
   state TEXT NOT NULL,
   updated TEXT NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS probe_totals(
+  region TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  source TEXT,
+  checked_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS probe_history(
+  region TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  previous_count INTEGER NOT NULL,
+  source TEXT,
+  checked_at TEXT NOT NULL,
+  PRIMARY KEY(region, checked_at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS probe_history_time ON probe_history(checked_at);
 `;
 
 const GAMES = `

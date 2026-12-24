@@ -282,6 +282,85 @@ function clearCheckpoint(db, region) {
   db.prepare("DELETE FROM checkpoint WHERE region=?").run(region);
 }
 
+/** Last cheap-probe sale totals per region (baseline for probeTotals.js). */
+function getProbeTotals(db) {
+  const rows = db
+    .prepare("SELECT region, count, source, checked_at FROM probe_totals")
+    .all();
+  const out = {};
+  for (const row of rows) {
+    out[row.region] = {
+      count: row.count,
+      source: row.source || "",
+      checkedAt: row.checked_at,
+    };
+  }
+  return out;
+}
+
+/** Store the probe totals that succeeded (entries with a numeric count). */
+function saveProbeTotals(db, entries, checkedAt = new Date().toISOString()) {
+  const stmt = db.prepare(
+    `INSERT INTO probe_totals(region, count, source, checked_at) VALUES (?,?,?,?)
+     ON CONFLICT(region) DO UPDATE SET count=excluded.count, source=excluded.source,
+       checked_at=excluded.checked_at`
+  );
+  const tx = db.transaction((items) => {
+    let saved = 0;
+    for (const entry of items || []) {
+      if (entry?.count == null || entry.error) continue;
+      stmt.run(entry.region, entry.count, entry.source || "", checkedAt);
+      saved += 1;
+    }
+    return saved;
+  });
+  return tx(entries);
+}
+
+/** Append count transitions (only rows where the count actually changed). */
+function appendProbeHistory(db, entries, checkedAt = new Date().toISOString()) {
+  const stmt = db.prepare(
+    `INSERT INTO probe_history(region, count, previous_count, source, checked_at) VALUES (?,?,?,?,?)
+     ON CONFLICT(region, checked_at) DO UPDATE SET count=excluded.count,
+       previous_count=excluded.previous_count, source=excluded.source`
+  );
+  const tx = db.transaction((items) => {
+    let saved = 0;
+    for (const entry of items || []) {
+      if (entry?.count == null || entry.previous == null || entry.previous === entry.count) continue;
+      stmt.run(entry.region, entry.count, entry.previous, entry.source || "", checkedAt);
+      saved += 1;
+    }
+    return saved;
+  });
+  return tx(entries);
+}
+
+/** Newest-first probe change history, optionally limited to one region. */
+function getProbeHistory(db, { region = null, limit = 50 } = {}) {
+  const rows = region
+    ? db
+        .prepare(
+          `SELECT region, count, previous_count, source, checked_at FROM probe_history
+           WHERE region=? ORDER BY checked_at DESC LIMIT ?`
+        )
+        .all(region, limit)
+    : db
+        .prepare(
+          `SELECT region, count, previous_count, source, checked_at FROM probe_history
+           ORDER BY checked_at DESC LIMIT ?`
+        )
+        .all(limit);
+  return rows.map((row) => ({
+    region: row.region,
+    count: row.count,
+    previous: row.previous_count,
+    delta: row.count - row.previous_count,
+    source: row.source || "",
+    checkedAt: row.checked_at,
+  }));
+}
+
 module.exports = {
   REGIONS,
   NSUID_FIELD,
@@ -300,4 +379,8 @@ module.exports = {
   saveCheckpoint,
   getCheckpoint,
   clearCheckpoint,
+  getProbeTotals,
+  saveProbeTotals,
+  appendProbeHistory,
+  getProbeHistory,
 };
