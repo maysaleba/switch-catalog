@@ -160,6 +160,17 @@ jobs:
           echo "scrapers=$scrapers" >> "$GITHUB_OUTPUT"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
+      - name: Snapshot on-sale sets before scrape
+        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
+        env:
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          if node priceScope.js snapshot --regions "$CHANGED" --output "$RUNNER_TEMP/price-before.json"; then
+            echo "PRICE_BEFORE_FILE=$RUNNER_TEMP/price-before.json" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Pre-scrape on-sale snapshot failed; prices will be fetched unscoped"
+          fi
+
       - name: Collect regional catalogs
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
@@ -201,15 +212,35 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         run: node mergeCatalog.js
 
+      - name: Compute delta price scope
+        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
+        env:
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          if [ -z "${PRICE_BEFORE_FILE:-}" ] || [ ! -f "$PRICE_BEFORE_FILE" ]; then
+            echo "::warning::No pre-scrape snapshot; prices will be fetched unscoped"
+            exit 0
+          fi
+          if node priceScope.js diff --before "$PRICE_BEFORE_FILE" --regions "$CHANGED" --output "$RUNNER_TEMP/price-scope.json"; then
+            echo "PRICE_SCOPE_FILE=$RUNNER_TEMP/price-scope.json" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Delta price scope failed; prices will be fetched unscoped"
+          fi
+
       - name: Fetch regional prices
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
         run: |
-          groups="${PRICE_GROUPS:-${GROUP:-all}}"
-          for group in $groups; do
-            echo "Fetching prices for group: $group"
-            node getPrices.js "$group"
-          done
+          if [ -n "${PRICE_SCOPE_FILE:-}" ]; then
+            echo "Fetching prices for added on-sale titles only"
+            node getPrices.js all --scope "$PRICE_SCOPE_FILE"
+          else
+            groups="${PRICE_GROUPS:-${GROUP:-all}}"
+            for group in $groups; do
+              echo "Fetching prices for group: $group"
+              node getPrices.js "$group"
+            done
+          fi
 
       - name: Track lowest prices
         if: ${{ steps.gate.outputs.run == 'true' }}

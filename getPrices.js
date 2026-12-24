@@ -161,11 +161,55 @@ function supportsEnglishForRegion(entry, region) {
   }
 }
 
-function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {} } = {}) {
+function normalizeNsuid(value) {
+  let text = String(value ?? "").trim();
+  if (/^D\d/.test(text)) text = text.slice(1);
+  return text;
+}
+
+const SCOPE_NSUID_FIELDS = [
+  "nsuid_us",
+  "nsuid_eu",
+  "nsuid_jp",
+  "nsuid_hk",
+  "nsuid_as",
+  "nsuid_ph",
+  "nsuid_kr",
+];
+
+/** Normalize a scope (array or {nsuids:[...]}) into a Set of NSUIDs. */
+function normalizeScope(scope) {
+  if (!scope || typeof scope !== "object") return null;
+  const raw = Array.isArray(scope) ? scope : scope.nsuids || scope.titles || null;
+  if (!Array.isArray(raw)) return null;
+  return new Set(raw.map(normalizeNsuid).filter(Boolean));
+}
+
+function entryNsuids(entry) {
+  const ids = [];
+  for (const field of SCOPE_NSUID_FIELDS) {
+    const value = entry?.[field];
+    if (value != null && String(value).trim() !== "") ids.push(normalizeNsuid(value));
+  }
+  return ids;
+}
+
+/** An entry is in scope when any of its regional NSUIDs matches the set. */
+function entryInScope(entry, scopeSet) {
+  if (!scopeSet) return true;
+  for (const id of entryNsuids(entry)) {
+    if (scopeSet.has(id)) return true;
+  }
+  return false;
+}
+
+function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {}, scope = null } = {}) {
   const active = activeCountries(groupArg);
   const countryToIds = {};
   const countryToIdToIndexes = {};
+  const scopeSet = normalizeScope(scope);
   let skippedActiveKnownSales = 0;
+  let skippedOutOfScope = 0;
 
   const upsert = (country, id, idx) => {
     if (!active.has(country)) return;
@@ -182,6 +226,10 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
 
   entries.forEach((e, idx) => {
     if (!e || e.active_in_base !== true) return;
+    if (scopeSet && !entryInScope(e, scopeSet)) {
+      skippedOutOfScope++;
+      return;
+    }
     if (e.nsuid_us) regionSets.US.forEach((c) => upsert(c, String(e.nsuid_us), idx));
     if (e.nsuid_eu) regionSets.EU.forEach((c) => upsert(c, String(e.nsuid_eu), idx));
     const phNsuid = e.nsuid_ph ?? e.nsuid_as;
@@ -208,7 +256,15 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
     countryToIdsArr[country] = Array.from(set);
   }
   log(`⏭️ Skipped ${skippedActiveKnownSales} country-price checks because sale_end is still active`);
-  return { countryToIds: countryToIdsArr, countryToIdToIndexes, skippedActiveKnownSales };
+  if (scopeSet) {
+    log(`⏭️ Skipped ${skippedOutOfScope} entries outside the delta price scope`);
+  }
+  return {
+    countryToIds: countryToIdsArr,
+    countryToIdToIndexes,
+    skippedActiveKnownSales,
+    skippedOutOfScope,
+  };
 }
 
 // ---------- network ----------
@@ -295,6 +351,7 @@ async function run({
   now = Date.now(),
   observedAt = new Date().toISOString(),
   fetchCountry = getPricesForCountry,
+  scope = null,
 } = {}) {
   activeCountries(groupArg); // validates the group before doing anything
   if (!fs.existsSync(entriesPath)) throw new Error(`Missing input file: ${entriesPath}`);
@@ -312,6 +369,7 @@ async function run({
       groupArg,
       now,
       log: console.log,
+      scope,
     });
     const countries = Object.keys(countryToIds).filter((c) => (countryToIds[c]?.length ?? 0) > 0);
     console.log(`Countries to fetch (${countries.length}): ${countries.join(", ") || "(none)"}`);
@@ -346,7 +404,7 @@ async function run({
 }
 
 function parseArgs(argv) {
-  const args = { folder: ROOT, group: "all", entries: null };
+  const args = { folder: ROOT, group: "all", entries: null, scope: null };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -354,6 +412,8 @@ function parseArgs(argv) {
     else if (arg.startsWith("--folder=")) args.folder = arg.slice(9);
     else if (arg === "--entries") args.entries = argv[++i];
     else if (arg.startsWith("--entries=")) args.entries = arg.slice(10);
+    else if (arg === "--scope") args.scope = argv[++i];
+    else if (arg.startsWith("--scope=")) args.scope = arg.slice(8);
     else positional.push(arg);
   }
   if (positional[0]) args.group = positional[0];
@@ -362,10 +422,14 @@ function parseArgs(argv) {
 
 if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
+  const scope = args.scope
+    ? JSON.parse(fs.readFileSync(path.resolve(args.scope), "utf8"))
+    : null;
   run({
     folder: path.resolve(args.folder),
     groupArg: args.group,
     entriesPath: path.resolve(args.entries || path.resolve(__dirname, "output/merged_enriched.json")),
+    scope,
   }).catch((err) => {
     console.error(err);
     process.exit(1);
@@ -378,6 +442,10 @@ module.exports = {
   getEntryKey,
   activeCountries,
   saleStillActive,
+  normalizeNsuid,
+  normalizeScope,
+  entryNsuids,
+  entryInScope,
   mergePriceMaps,
   toPriceCache,
   hydratePreviousPrices,

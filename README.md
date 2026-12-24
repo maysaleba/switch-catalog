@@ -104,10 +104,20 @@ node importReference.js
 node popularity.js                          # uses GCP_SERVICE_ACCOUNT_JSON, GA_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS
 ```
 
-- `getPrices.js` reads `output/merged_enriched.json` and the previous cache from `prices.sqlite`, reuses cached prices while `sale_end` is active, fetches missing/expired countries for the selected group, then replaces the current cache and appends offer observations.
+- `getPrices.js` reads `output/merged_enriched.json` and the previous cache from `prices.sqlite`, reuses cached prices while `sale_end` is active, fetches missing/expired countries for the selected group, then replaces the current cache and appends offer observations. With `--scope <file>` it only fetches entries whose any regional NSUID is in the scope's `nsuids` list (all applicable countries per group); unscoped runs keep the previous behavior.
 - `trackLowest.js` reads `prices.sqlite` + `lowest.sqlite`, fetches USD→PHP FX rates, applies the `global_php_v5` status rules (including excluded countries and Argentina ARS tax), saves `lowest.sqlite`, and writes `output/current_sale_status.json`.
 - `importReference.js` replaces `hltb.sqlite` / `metacritic.sqlite` from `hltb.json` and `metacritic_switch.csv` at the repository root (override with `--hltb` / `--metacritic`), preserving source row order for tie-breaking.
 - `popularity.js` fetches GA4 views for Switch game pages (last URL segment) and caches them in `popularity.sqlite` with a fetch timestamp; consumers ignore a cache older than 24 hours.
+
+Delta price scope (probe mode only):
+
+```powershell
+node priceScope.js snapshot --regions us,eu --output before.json   # before scrapers
+node priceScope.js diff --before before.json --regions us,eu --output scope.json
+node getPrices.js all --scope scope.json
+```
+
+`priceScope.js` compares the on-sale NSUID sets before and after a scrape (membership for us/jp/hk/as, EU Solr `price_has_discount_b:true` for eu) and the scope file lists only the newly added NSUIDs. `getPrices.js --scope` matches any regional NSUID of an entry, so all applicable countries of those added titles get fetched even when only one region is on sale.
 
 ## Sale-count probes
 
@@ -190,7 +200,9 @@ Every active entry becomes a game page: the **no-deal state is the default** and
 
 It also accepts a `probe_first` boolean input (default `false`). When `true`, the run restores state, runs `probeTotals.js --json`, and only proceeds to the scrapers, pricing, build, state backup, and Pages deploy when at least one region's sale count changed. If nothing changed, the job finishes green after the probe without touching state or publishing.
 
-In probe mode the changed regions decide the scope; the `price_group` input is ignored. A change in `us` runs only `fetchUs.js` and `getPrices.js us`; a change in `eu` runs only `fetchEu.js` and `getPrices.js eu`; a change in `as`, `jp`, or `hk` runs the matching PH/JP/HK scraper(s) and `getPrices.js asia`. Merge, lowest tracking, reference import, popularity, build/export, backup, and deploy still run for the whole dataset (unchanged regions keep their prior data and cached prices). A refresh run follows up with a post-scrape `probeTotals.js` so the stored baseline reflects the state that was actually published. Playwright Chromium is installed for `all`, `asia`, or any `probe_first` run (the JP probe uses it).
+In probe mode the changed regions decide the scope; the `price_group` input is ignored. A change in `us` runs only `fetchUs.js` (and `getPrices.js` for the delta titles, see below); `eu` runs only `fetchEu.js`; `as`, `jp`, or `hk` run the matching PH/JP/HK scraper(s). Merge, lowest tracking, reference import, popularity, build/export, backup, and deploy still run for the whole dataset (unchanged regions keep their prior data and cached prices). A refresh run follows up with a post-scrape `probeTotals.js` so the stored baseline reflects the state that was actually published. Playwright Chromium is installed for `all`, `asia`, or any `probe_first` run (the JP probe uses it).
+
+Probe-mode price fetches are additionally limited to the **delta**: before the scrapers run, `priceScope.js snapshot` stores each changed region's on-sale NSUID set (`catalog.sqlite` membership for us/jp/hk/as; a EU Solr query with `price_has_discount_b:true` for eu); after the scrape and merge, `priceScope.js diff` writes the newly added NSUIDs to `$RUNNER_TEMP/price-scope.json`, and `getPrices.js all --scope <file>` fetches only those titles across every applicable country (so a +1 US title costs ~14 country requests instead of the whole US group). If the snapshot or diff fails, the run warns and falls back to the region-group price fetch. Scheduled `price_group` runs stay unscoped and unchanged.
 
 ### External cron (cron-job.org)
 
