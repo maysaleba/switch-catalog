@@ -361,6 +361,50 @@ function getProbeHistory(db, { region = null, limit = 50 } = {}) {
   }));
 }
 
+/** Append one executed refresh (trigger, changed regions, scrapers, price groups). */
+function appendRefreshLog(db, entry) {
+  const info = db
+    .prepare(
+      `INSERT INTO refresh_log(started, trigger, region_group, changed, scrapers, price_groups)
+       VALUES (@started, @trigger, @region_group, @changed, @scrapers, @price_groups)`
+    )
+    .run({
+      started: entry?.started || new Date().toISOString(),
+      trigger: entry?.trigger || "scheduled",
+      region_group: entry?.regionGroup || "all",
+      changed: entry?.changed || "",
+      scrapers: entry?.scrapers || "",
+      price_groups: entry?.priceGroups || "",
+    });
+  return Number(info.lastInsertRowid);
+}
+
+/** Newest-first refresh log, optionally filtered by trigger. */
+function getRefreshLog(db, { limit = 50, trigger = null } = {}) {
+  const rows = trigger
+    ? db
+        .prepare(
+          `SELECT id, started, trigger, region_group, changed, scrapers, price_groups
+           FROM refresh_log WHERE trigger=? ORDER BY started DESC, id DESC LIMIT ?`
+        )
+        .all(trigger, limit)
+    : db
+        .prepare(
+          `SELECT id, started, trigger, region_group, changed, scrapers, price_groups
+           FROM refresh_log ORDER BY started DESC, id DESC LIMIT ?`
+        )
+        .all(limit);
+  return rows.map((row) => ({
+    id: row.id,
+    started: row.started,
+    trigger: row.trigger,
+    regionGroup: row.region_group,
+    changed: row.changed,
+    scrapers: row.scrapers,
+    priceGroups: row.price_groups,
+  }));
+}
+
 module.exports = {
   REGIONS,
   NSUID_FIELD,
@@ -383,4 +427,6 @@ module.exports = {
   saveProbeTotals,
   appendProbeHistory,
   getProbeHistory,
+  appendRefreshLog,
+  getRefreshLog,
 };

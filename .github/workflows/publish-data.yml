@@ -1,4 +1,5 @@
 name: Refresh Switch data
+run-name: Refresh Switch data [${{ inputs.probe_first && 'probe' || 'scheduled' }} - ${{ inputs.price_group || 'all' }}]
 
 on:
   workflow_dispatch:
@@ -89,6 +90,8 @@ jobs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "Recent sale-count changes:"
           node probeTotals.js --history --limit 10 || true
+          echo "Recent refreshes:"
+          node refreshLog.js list --limit 10 || true
 
       - name: Decide whether to refresh
         id: gate
@@ -96,6 +99,12 @@ jobs:
           PROBE_FIRST: ${{ inputs.probe_first }}
           CHANGED: ${{ steps.probe.outputs.changed }}
         run: |
+          if [ "$PROBE_FIRST" = "true" ]; then
+            trigger=probe
+          else
+            trigger=scheduled
+          fi
+          echo "trigger=$trigger" >> "$GITHUB_OUTPUT"
           if [ "$PROBE_FIRST" != "true" ]; then
             echo "probe_first=false; running price_group=$GROUP"
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -247,6 +256,21 @@ jobs:
           else
             node probeTotals.js --only "$regions" --skip-browser
           fi
+
+      - name: Record refresh log
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        continue-on-error: true
+        env:
+          TRIGGER: ${{ steps.gate.outputs.trigger }}
+          REGION_GROUP: ${{ env.GROUP }}
+          CHANGED: ${{ steps.probe.outputs.changed }}
+        run: |
+          node refreshLog.js add \
+            --trigger "$TRIGGER" \
+            --group "$REGION_GROUP" \
+            --changed "$CHANGED" \
+            --scrapers "${RUN_SCRIPTS:-}" \
+            --groups "${PRICE_GROUPS:-}"
 
       - name: Back up state and retain seed plus seven recent snapshots
         if: ${{ steps.gate.outputs.run == 'true' }}

@@ -58,6 +58,17 @@ CREATE TABLE IF NOT EXISTS probe_history(
   PRIMARY KEY(region, checked_at)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS probe_history_time ON probe_history(checked_at);
+
+CREATE TABLE IF NOT EXISTS refresh_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  region_group TEXT NOT NULL DEFAULT 'all',
+  changed TEXT NOT NULL DEFAULT '',
+  scrapers TEXT NOT NULL DEFAULT '',
+  price_groups TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS refresh_log_time ON refresh_log(started);
 `;
 
 const GAMES = `

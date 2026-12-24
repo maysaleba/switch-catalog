@@ -141,6 +141,20 @@ node probeTotals.js --history --json
 
 Output looks like `2026-12-26T03:30:12.345Z  us  9985 -> 10010 (+25)  us:algolia#nbHits`. The history lives inside the encrypted state snapshot alongside the baselines.
 
+### Probe vs scheduled refreshes
+
+Every executed refresh is recorded in `refresh_log` (also inside `catalog.sqlite`) with `started`, `trigger` (`probe` or `scheduled`), `region_group`, `changed` regions, `scrapers`, and `price_groups`. `trigger` is `probe` when the run had `probe_first=true` (probe cron or a manual probe) and `scheduled` for a regular `price_group` dispatch; probe runs that skip the refresh are not logged because they do not save state.
+
+The run title in the Actions list also shows the trigger, e.g. `Refresh Switch data [probe - all]` vs `Refresh Switch data [scheduled - us]`.
+
+```powershell
+node refreshLog.js list                    # newest first, up to 50 rows
+node refreshLog.js list --trigger probe
+node refreshLog.js list --limit 10 --json
+```
+
+Output looks like `2026-12-26T03:07:00.000Z  scheduled  group=us  scrapers=fetchUs.js  changed=-  groups=us`.
+
 ## Website build and static export
 
 ```powershell

@@ -22,6 +22,7 @@
     "export": "node exportSwitch.js",
     "verify": "node verifySwitch.js",
     "probe": "node probeTotals.js",
+    "refreshes": "node refreshLog.js list",
     "state": "node catalogState.js"
   },
   "dependencies": {
