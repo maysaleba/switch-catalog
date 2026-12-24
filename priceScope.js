@@ -168,6 +168,29 @@ function readBefore(file) {
   return {};
 }
 
+/** Resolve titles for added NSUIDs from catalog.sqlite (JP rows may keep a D prefix). */
+function lookupAddedTitles(folder, added, regions, limit = 100) {
+  const out = {};
+  if (!fs.existsSync(path.join(folder, FILES.catalog))) return out;
+  const db = catalogDb.openCatalog(folder);
+  try {
+    const stmt = db.prepare(
+      "SELECT title FROM listings WHERE region=? AND (nsuid=? OR nsuid=?) LIMIT 1"
+    );
+    for (const region of regions || []) {
+      out[region] = new Map();
+      const ids = (added?.[region] || []).slice(0, limit);
+      for (const id of ids) {
+        const row = stmt.get(region, id, `D${id}`);
+        if (row?.title) out[region].set(id, row.title);
+      }
+    }
+  } finally {
+    close(db);
+  }
+  return out;
+}
+
 async function snapshot({ folder = ROOT, regions = KNOWN_REGIONS, output } = {}) {
   const selected = (regions || []).filter((region) => KNOWN_REGIONS.includes(region));
   if (!selected.length) throw new Error("No known regions selected");
@@ -217,6 +240,20 @@ async function diff({ folder = ROOT, regions = KNOWN_REGIONS, beforeFile, output
     })
     .join("; ");
   console.log(`Delta price scope (${nsuids.length} added NSUIDs): ${summary}`);
+  const titles = lookupAddedTitles(folder, added, selected);
+  let printed = 0;
+  const maxPrinted = 100;
+  for (const region of selected) {
+    for (const id of added[region] || []) {
+      if (printed >= maxPrinted) break;
+      const title = titles[region]?.get(id);
+      console.log(`  added ${region}: ${id}${title ? ` - ${title}` : ""}`);
+      printed += 1;
+    }
+  }
+  if (nsuids.length > printed) {
+    console.log(`  ... and ${nsuids.length - printed} more added NSUIDs (see scope JSON)`);
+  }
   if (!output) console.log(JSON.stringify(payload));
   return payload;
 }
@@ -262,6 +299,7 @@ module.exports = {
   regionOnSaleSets,
   diffAdded,
   readBefore,
+  lookupAddedTitles,
   snapshot,
   diff,
   main,

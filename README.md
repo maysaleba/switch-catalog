@@ -117,7 +117,13 @@ node priceScope.js diff --before before.json --regions us,eu --output scope.json
 node getPrices.js all --scope scope.json
 ```
 
-`priceScope.js` compares the on-sale NSUID sets before and after a scrape (membership for us/jp/hk/as, EU Solr `price_has_discount_b:true` for eu) and the scope file lists only the newly added NSUIDs. `getPrices.js --scope` matches any regional NSUID of an entry, so all applicable countries of those added titles get fetched even when only one region is on sale.
+What it does, in plain terms: the probe only tells us a region's **count** of on-sale titles changed. Before the scraper runs we save the full list of NSUIDs that are currently on sale (the "before" set). After the scraper and merge we build the list again (the "after" set) and keep only the NSUIDs that were not in the before set. Those added NSUIDs are written to `scope.json` and `getPrices.js --scope` fetches prices only for entries whose any regional NSUID is in that list — all applicable countries of each added title, so a game added to a US sale still gets its usual regular prices for the other regions.
+
+Where the sets come from: `us`/`jp`/`hk`/`as` use the latest completed scraper run's `on_sale=1` membership in `catalog.sqlite`; `eu` uses a Solr query with `price_has_discount_b:true` because the EU scraper keeps the whole catalog marked active.
+
+Safety: the scope only limits which titles get a fresh HTTP price lookup — it never removes data. If the snapshot or diff step fails, the workflow logs a warning and falls back to the normal region-group price fetch. If the diff finds no additions, `getPrices.js` makes no requests and the price cache is still rewritten from previously cached values.
+
+The `diff` step prints each added NSUID with its title in the Actions log, e.g. `added jp: 70010000000035 - Some Game` (up to 100 lines; the full list stays in the scope JSON and is consumed by `getPrices.js`).
 
 ## Sale-count probes
 

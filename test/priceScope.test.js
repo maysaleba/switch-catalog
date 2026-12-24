@@ -91,6 +91,30 @@ test("readMembership returns latest on-sale membership from catalog.sqlite", (t)
   assert.deepEqual([...membership.us], ["100"]);
 });
 
+test("lookupAddedTitles resolves titles and handles D-prefixed JP rows", (t) => {
+  const folder = tempFolder();
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const db = catalogDb.openCatalog(folder);
+  catalogDb.saveRegionSnapshot(
+    db,
+    "jp",
+    [
+      { nsuid_jp: "D70010000000029", title: "JP Game", active_in_base: true },
+      { nsuid_jp: "D70010000000035", title: "Other Game", active_in_base: true },
+    ],
+    { started: "2026-01-01T00:00:00.000Z", currentNsuids: new Set(["D70010000000029"]) }
+  );
+  close(db);
+
+  const titles = priceScope.lookupAddedTitles(
+    folder,
+    { jp: ["70010000000029", "999"] },
+    ["jp"]
+  );
+  assert.equal(titles.jp.get("70010000000029"), "JP Game");
+  assert.equal(titles.jp.has("999"), false);
+});
+
 test("snapshot and diff against a catalog folder", async (t) => {
   const root = tempFolder();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -128,6 +152,9 @@ test("snapshot and diff against a catalog folder", async (t) => {
   assert.deepEqual(result.added, { us: ["2"] });
   assert.deepEqual(result.nsuids, ["2"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(scopeFile, "utf8")).nsuids, ["2"]);
+  const titles = priceScope.lookupAddedTitles(folder, result.added, ["us"]);
+  assert.equal(titles.us.get("2"), "New");
+  assert.equal(titles.us.has("1"), false);
 });
 
 test("price scope matches entries by any NSUID and fetches all applicable regions", () => {
