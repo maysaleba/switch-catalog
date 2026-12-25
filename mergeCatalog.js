@@ -27,6 +27,15 @@ const MANUAL_MATCHES = {
       supportLanguage: "en",
     },
   },
+  eu: {
+    // Nintendo EU's Solr entry for the Switch 2 Edition carries the Upgrade
+    // Pack's title, so it builds the pack's slug and never auto-matches the
+    // US Switch 2 Edition row (nor the pack row's own EU NSUID). Pin the
+    // edition's real EU NSUID to the US base row.
+    "70010000098624": {
+      nsuid: "70010000098625",
+    },
+  },
 };
 
 // ====== utils ======
@@ -563,6 +572,17 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
   }
 
   let euBaseAppendedCount = 0;
+  let euBaseDuplicateSlugSkipped = 0;
+  // Slug index of the already-merged entries (last wins, matching the website
+  // build's duplicate-slug behavior). An EU fallback row that reuses an
+  // existing slug would otherwise be appended as a second entry with the same
+  // slug and overwrite the matched entry in buildWebsite.js (e.g. a duplicate
+  // EU DLC row that claimed the full edition's NSUID).
+  const mergedByUrlKey = new Map();
+  for (const entry of merged) {
+    const key = getUrlKey(entry);
+    if (key) mergedByUrlKey.set(key, entry);
+  }
   for (const game of euLeftovers) {
     const item = { ...game };
     const wasActiveInitially = item.active_in_base === true;
@@ -573,6 +593,41 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
       const uk = getUrlKey(item);
       if (uk) item.urlKey = uk;
     }
+
+    const slugKey = getUrlKey(item);
+    const existing = slugKey ? mergedByUrlKey.get(slugKey) : null;
+    if (existing) {
+      // Duplicate slug: never append a second entry. Fill only missing EU
+      // fields on the existing entry; never replace its NSUID/product code.
+      const nsuidEu = normalizeNsuid("eu", item.nsuid_eu ?? item.nsuid ?? null);
+      if (!isNonEmpty(existing.nsuid_eu) && isNonEmpty(nsuidEu)) {
+        existing.nsuid_eu = String(nsuidEu).trim();
+      }
+      if (!isNonEmpty(existing.productCode_eu) && isNonEmpty(item.productCode_eu)) {
+        existing.productCode_eu = String(item.productCode_eu).trim().toUpperCase();
+      }
+      const supLang = pickSupportLanguage(item);
+      if (!isNonEmpty(existing.supportLanguage_eu) && isNonEmpty(supLang)) {
+        existing.supportLanguage_eu = String(supLang).trim();
+      }
+      if (!isNonEmpty(existing.imageSquare_eu) && isNonEmpty(item.imageSquare)) {
+        existing.imageSquare_eu = String(item.imageSquare).trim();
+      }
+      if (!isNonEmpty(existing.description) && isNonEmpty(item.description)) {
+        existing.description = String(item.description).trim();
+      }
+      if (item.active_in_base === true && existing.active_in_base !== true) {
+        activeRaiseCounts.eu += 1;
+        existing.active_in_base = true;
+        const title = existing.title ? `"${existing.title}"` : "";
+        activeRaiseEvents.push(
+          `raised active_in_base by EU for duplicate-slug leftover ${title} (slug: ${slugKey})`
+        );
+      }
+      euBaseDuplicateSlugSkipped += 1;
+      continue;
+    }
+
     const strictHit = !!(item.urlKey && STRICT_URLKEYS.has(item.urlKey));
 
     for (const region of secondaryRegions) {
@@ -615,7 +670,9 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
       const ukNow = getUrlKey(item);
       if (ukNow) item.urlKey = ukNow;
     }
-    merged.push(sortKeysPretty(item));
+    const appended = sortKeysPretty(item);
+    merged.push(appended);
+    if (slugKey) mergedByUrlKey.set(slugKey, appended);
     euBaseAppendedCount++;
   }
 
@@ -652,6 +709,7 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
 
   const logLines = [];
   logLines.push(`EU-base entries appended to final output: ${euBaseAppendedCount}`);
+  logLines.push(`EU-base duplicates skipped (slug already in output): ${euBaseDuplicateSlugSkipped}`);
   logLines.push(`Merge run @ ${new Date().toISOString()}`);
   logLines.push(`US base entries: ${US_BASE_COUNT}`);
   logLines.push(`Final output total (after EU fallback append): ${clean.length}`);
@@ -701,6 +759,7 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
     summary: {
       usBase: US_BASE_COUNT,
       euBaseAppended: euBaseAppendedCount,
+      euBaseDuplicateSkipped: euBaseDuplicateSlugSkipped,
       total: clean.length,
       usToUnmatched,
       ruleCounts,
@@ -751,6 +810,9 @@ function run({
   }
 
   console.log(`✅ Merged ${games.length} entries (US base ${summary.usBase} | EU-base appended ${summary.euBaseAppended})`);
+  if (summary.euBaseDuplicateSkipped) {
+    console.log(`↪️  EU-base duplicates skipped (slug already present): ${summary.euBaseDuplicateSkipped}`);
+  }
   for (const region of REGIONS) {
     const matched = summary.usBase - summary.usToUnmatched[region];
     console.log(`✅ Matched ${region === "as" ? "PH" : region.toUpperCase()} to US base: ${matched} / ${summary.usBase}`);

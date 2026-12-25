@@ -114,6 +114,38 @@ test("merge uses title fallback when url keys differ", () => {
   assert.equal(games[0].nsuid_eu, "70010000000021");
 });
 
+test("merge applies the manual EU match for the Switch 2 Edition NSUID", () => {
+  const usRow = baseUs({
+    title: "FANTASY LIFE i: The Girl Who Steals Time Nintendo Switch™ 2 Edition",
+    urlKey: "fantasy-life-i-the-girl-who-steals-time-nintendo-switch-2-edition-switch-2",
+    platform: "Nintendo Switch 2",
+    nsuid_us: "70010000098624",
+    productCode_us: "HACPA8C8A",
+    active_in_base: true,
+  });
+  // EU Solr entry has the Upgrade Pack's title (so a different slug) but the
+  // Switch 2 Edition's NSUID.
+  const euEdition = {
+    title: "FANTASY LIFE i: The Girl Who Steals Time - Nintendo Switch™ 2 Edition Upgrade Pack",
+    urlKey: "fantasy-life-i-the-girl-who-steals-time-nintendo-switch-2-edition-upgrade-pack-switch-2",
+    platform: "Nintendo Switch 2",
+    nsuid_eu: "70010000098625",
+    dlcType: "GAME",
+    active_in_base: true,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [usRow],
+    jp: [],
+    hk: [],
+    eu: [euEdition],
+    as: [],
+  });
+  assert.equal(summary.euBaseAppended, 0);
+  assert.equal(games.length, 1);
+  assert.equal(games[0].nsuid_eu, "70010000098625");
+  assert.equal(games[0].nsuid_us, "70010000098624");
+});
+
 test("merge appends EU fallback base rows and matches leftovers into them", () => {
   const euRow = {
     title: "Euro Only",
@@ -143,6 +175,57 @@ test("merge appends EU fallback base rows and matches leftovers into them", () =
   const euro = games.find((row) => row.nsuid_eu === "70010000000300");
   assert.equal(euro.nsuid_jp, "70010000000301");
   assert.equal(euro.active_in_base, true);
+});
+
+test("merge skips EU fallback rows that duplicate an existing slug", () => {
+  const usRow = baseUs({
+    urlKey: "alpha-game-switch",
+    nsuid_us: "70050000000001",
+    nsuid_eu: "70050000000002",
+    productCode_us: "HACPA8C8A",
+    active_in_base: true,
+  });
+  // The EU listing has two rows under the same slug: the correct one (7005...)
+  // and a duplicate (e.g. a DLC row claiming the full edition's 7001... NSUID).
+  // The duplicate becomes an EU fallback leftover and must not append a second
+  // entry or overwrite the matched EU NSUID.
+  const euMatched = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70050000000002",
+    dlcType: "DLC",
+    active_in_base: true,
+  };
+  const euDuplicate = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000009999",
+    dlcType: "GAME",
+    active_in_base: true,
+  };
+  const euOnly = {
+    title: "Euro Only",
+    urlKey: "euro-only-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000300",
+    active_in_base: true,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [usRow],
+    jp: [],
+    hk: [],
+    eu: [euMatched, euDuplicate, euOnly],
+    as: [],
+  });
+  assert.equal(summary.euBaseAppended, 1);
+  assert.equal(summary.euBaseDuplicateSkipped, 1);
+  assert.equal(games.filter((row) => row.urlKey === "alpha-game-switch").length, 1);
+  const alpha = games.find((row) => row.urlKey === "alpha-game-switch");
+  assert.equal(alpha.nsuid_eu, "70050000000002");
+  assert.equal(alpha.nsuid_us, "70050000000001");
+  assert.ok(games.find((row) => row.urlKey === "euro-only-switch"));
 });
 
 test("merge promotes active PH leftovers with Philippines aliases and skips inactive ones", () => {

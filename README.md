@@ -242,6 +242,14 @@ All triggers (probe cron, scheduled `price_group` crons, manual runs) share the 
 4. Enable GitHub Pages for the repository (GitHub Actions source).
 5. Add the same `GCP_SERVICE_ACCOUNT_JSON` secret used by `switch-games` for popularity; without it the last cached GA data is reused (or native order if older than 24h).
 
+## Cached-price repair
+
+```powershell
+node repairPrices.js --keys slug-a,slug-b [--keep-offers]
+```
+
+Deletes the `prices` (and `offers`) cache rows for the given slug keys so `getPrices.js` re-fetches them on the next run — needed when a stale cached sale (`sale_end` still in the future) blocks a refetch. In the workflow, dispatch with the `repair_keys` input (comma-separated slugs, `probe_first` off); the repair step runs right after the state restore.
+
 ## Encrypted backup
 
 ```powershell

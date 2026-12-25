@@ -13,6 +13,10 @@ on:
         description: 'Probe sale counts first and skip the full refresh when nothing changed'
         type: boolean
         default: false
+      repair_keys:
+        description: 'Comma-separated slug keys whose cached prices should be cleared before fetching'
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -78,6 +82,12 @@ jobs:
           test -n "$asset"
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/previous.enc"
           node catalogState.js restore "$RUNNER_TEMP/previous.enc"
+
+      - name: Repair cached prices for selected slugs
+        if: ${{ inputs.repair_keys != '' && !inputs.probe_first }}
+        env:
+          REPAIR_KEYS: ${{ inputs.repair_keys }}
+        run: node repairPrices.js --keys "$REPAIR_KEYS"
 
       - name: Probe sale counts
         id: probe
