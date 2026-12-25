@@ -109,6 +109,7 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(row.PercentOff, "75%");
   assert.equal(row.Price, "100");
   assert.equal(row.Currency, "USD");
+  assert.deepEqual(row.RegularPrices, { US: "100", CA: "120" });
   assert.equal(row.SaleEnds, "2026-12-31");
   assert.equal(row.SaleStarted, "2026-12-01");
   assert.equal(row.MainStory, 2);
@@ -142,6 +143,7 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(expired.Price, "");
   assert.equal(expired.Currency, "");
   assert.equal(expired.CanadaPrice, "");
+  assert.deepEqual(expired.RegularPrices, {});
 });
 
 test("row builder requires latest scraper membership for an active sale", () => {

@@ -343,6 +343,15 @@ function buildRowFromSource(g, {
     : "";
   const salePriceUS = activePrices.US?.sale ?? "";
   const PercentOff = onSale ? computeMaxPercentOffAcrossRegions(activePrices) : "";
+  // Per-region regular prices for countries currently on sale, so the website
+  // can strike each region's own regular price instead of one shared value.
+  // Countries not on sale already carry their regular price in the region
+  // price field, so they need no entry here.
+  const regularPrices = {};
+  for (const [country, p] of Object.entries(activePrices)) {
+    const regular = p?.regular;
+    if (regular != null && String(regular) !== "") regularPrices[country] = String(regular);
+  }
   const hltb = matchHltb ? matchHltb(g.title || "") : EMPTY_HLTB;
   const Image = buildImageUrl(g);
   const MexPrice = buildMexPrice(g);
@@ -395,6 +404,7 @@ function buildRowFromSource(g, {
     NorwayPrice: regionPrice("NO"),
     Price: regularPick.value,
     Currency: regularPick.currency,
+    RegularPrices: regularPrices,
     MexicoPrice: regionPrice("MX"),
     MainExtra: hltb.MainExtra,
     SalePrice: salePriceUS,
