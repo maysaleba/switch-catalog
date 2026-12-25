@@ -270,6 +270,65 @@ test("getPrices run with a scoped delta only fetches scoped titles", async (t) =
   assert.deepEqual(emptyCalls, []);
 });
 
+test("EU baseline: remember stores the set and snapshot reads it without a live query", async (t) => {
+  const folder = tempFolder();
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+
+  const saved = await priceScope.remember({
+    folder,
+    regions: ["eu"],
+    fetchEu: async () => ["70010000000002", "70010000000001"],
+  });
+  assert.deepEqual(saved, { eu: ["70010000000002", "70010000000001"] });
+
+  const beforeFile = path.join(folder, "before.json");
+  const payload = await priceScope.snapshot({ folder, regions: ["eu"], output: beforeFile });
+  assert.deepEqual(payload.sets.eu, ["70010000000001", "70010000000002"]);
+  assert.ok(fs.existsSync(beforeFile));
+
+  // Diff with a live after-set that adds one NSUID, then verify the stored set updates.
+  const scopeFile = path.join(folder, "scope.json");
+  const result = await priceScope.diff({
+    folder,
+    regions: ["eu"],
+    beforeFile,
+    output: scopeFile,
+    fetchEu: async () => ["70010000000001", "70010000000002", "70010000000003"],
+  });
+  assert.deepEqual(result.added, { eu: ["70010000000003"] });
+  assert.deepEqual(result.nsuids, ["70010000000003"]);
+
+  const db = catalogDb.openCatalog(folder);
+  try {
+    const stored = catalogDb.getOnSaleSet(db, "eu");
+    assert.deepEqual(stored.nsuids, ["70010000000001", "70010000000002", "70010000000003"]);
+  } finally {
+    close(db);
+  }
+});
+
+test("EU snapshot fails cleanly when no baseline was remembered", async (t) => {
+  const folder = tempFolder();
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  await assert.rejects(
+    () => priceScope.snapshot({ folder, regions: ["eu"] }),
+    /No stored EU on-sale set/
+  );
+});
+
+test("remember is a no-op for membership regions", async (t) => {
+  const folder = tempFolder();
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const result = await priceScope.remember({
+    folder,
+    regions: ["us", "jp"],
+    fetchEu: async () => {
+      throw new Error("should not query EU");
+    },
+  });
+  assert.deepEqual(result, {});
+});
+
 test("parseRegions splits and lowercases the region list", () => {
   assert.deepEqual(priceScope.parseRegions("US, eu ,jp"), ["us", "eu", "jp"]);
   assert.equal(priceScope.parseRegions(""), null);

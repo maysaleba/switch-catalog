@@ -405,6 +405,27 @@ function getRefreshLog(db, { limit = 50, trigger = null } = {}) {
   }));
 }
 
+/** Persist a region's on-sale NSUID set (used as the "before" baseline for EU). */
+function saveOnSaleSet(db, region, nsuids, checkedAt = new Date().toISOString()) {
+  db.prepare(
+    `INSERT INTO on_sale_sets(region, nsuids, checked_at) VALUES (?,?,?)
+     ON CONFLICT(region) DO UPDATE SET nsuids=excluded.nsuids, checked_at=excluded.checked_at`
+  ).run(region, JSON.stringify(Array.from(nsuids || [], String)), checkedAt);
+}
+
+/** Stored on-sale NSUID set for a region, or null when none was saved yet. */
+function getOnSaleSet(db, region) {
+  const row = db.prepare("SELECT nsuids, checked_at FROM on_sale_sets WHERE region=?").get(region);
+  if (!row) return null;
+  try {
+    const list = JSON.parse(row.nsuids);
+    if (!Array.isArray(list)) return null;
+    return { nsuids: list.map(String), checkedAt: row.checked_at };
+  } catch {
+    return null;
+  }
+}
+
 module.exports = {
   REGIONS,
   NSUID_FIELD,
@@ -429,4 +450,6 @@ module.exports = {
   getProbeHistory,
   appendRefreshLog,
   getRefreshLog,
+  saveOnSaleSet,
+  getOnSaleSet,
 };

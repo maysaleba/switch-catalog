@@ -273,6 +273,11 @@ jobs:
         run: |
           if [ "$PROBE_FIRST" = "true" ]; then
             node probeTotals.js --only "$CHANGED"
+            if [ -z "${PRICE_SCOPE_FILE:-}" ]; then
+              case ",$CHANGED," in
+                *,eu,*) node priceScope.js remember --regions eu || true ;;
+              esac
+            fi
             exit 0
           fi
           case "$GROUP" in
@@ -287,6 +292,9 @@ jobs:
           else
             node probeTotals.js --only "$regions" --skip-browser
           fi
+          case " $regions " in
+            *" eu "*) node priceScope.js remember --regions eu || true ;;
+          esac
 
       - name: Record refresh log
         if: ${{ steps.gate.outputs.run == 'true' }}

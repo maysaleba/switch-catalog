@@ -12,9 +12,11 @@
  *
  * Sources per region:
  *   us, jp, hk, as  latest completed scraper membership (`on_sale=1` NSUIDs)
- *   eu              EU Solr listing with `price_has_discount_b:true`
- *                   (fetchEu.js keeps the broader `:*` filter, so its
- *                   membership is the full EU catalog and cannot be used)
+ *   eu              stored set in `catalog.sqlite` (`on_sale_sets` table), seeded
+ *                   by `remember` after scheduled refreshes and updated by `diff`
+ *                   (the EU scraper keeps the broader `:*` filter, so its
+ *                   membership is the full EU catalog and cannot be used, and a
+ *                   live query at snapshot time would already include the change)
  *
  * The scope file lists the added NSUIDs; getPrices.js --scope matches any
  * NSUID of an entry, so every applicable country of an added title is priced
@@ -22,6 +24,7 @@
  *
  * Run: node priceScope.js snapshot --regions us,eu --output before.json
  *      node priceScope.js diff --before before.json --regions us,eu --output scope.json
+ *      node priceScope.js remember --regions eu
  */
 
 const fs = require("fs");
@@ -142,6 +145,43 @@ async function regionOnSaleSets({
   return sets;
 }
 
+/** Regions whose on-sale set is persisted in catalog.sqlite (EU membership is unusable). */
+const STORED_SET_REGIONS = ["eu"];
+
+function readStoredSets(folder, regions) {
+  const out = {};
+  if (!fs.existsSync(path.join(folder, FILES.catalog))) return out;
+  const db = catalogDb.openCatalog(folder);
+  try {
+    for (const region of regions || []) {
+      if (!STORED_SET_REGIONS.includes(region)) continue;
+      const entry = catalogDb.getOnSaleSet(db, region);
+      if (entry && Array.isArray(entry.nsuids)) {
+        out[region] = entry.nsuids.map(normalizeNsuid).filter(Boolean).sort();
+      }
+    }
+  } finally {
+    close(db);
+  }
+  return out;
+}
+
+function writeStoredSets(folder, sets, checkedAt = new Date().toISOString()) {
+  const entries = Object.entries(sets || {}).filter(([region]) =>
+    STORED_SET_REGIONS.includes(region)
+  );
+  if (!entries.length) return 0;
+  const db = catalogDb.openCatalog(folder);
+  try {
+    for (const [region, nsuids] of entries) {
+      catalogDb.saveOnSaleSet(db, region, nsuids, checkedAt);
+    }
+    return entries.length;
+  } finally {
+    close(db);
+  }
+}
+
 /** Added NSUIDs (after - before) per region, flattened for getPrices --scope. */
 function diffAdded(before, after, regions) {
   const added = {};
@@ -194,11 +234,17 @@ function lookupAddedTitles(folder, added, regions, limit = 100) {
 async function snapshot({ folder = ROOT, regions = KNOWN_REGIONS, output } = {}) {
   const selected = (regions || []).filter((region) => KNOWN_REGIONS.includes(region));
   if (!selected.length) throw new Error("No known regions selected");
-  const sets = await regionOnSaleSets({
-    membership: readMembership(folder),
-    regions: selected,
-    log: (message) => console.error(message),
-  });
+  const sets = setsFromMembership(readMembership(folder), selected);
+  const stored = readStoredSets(folder, selected);
+  for (const region of selected) {
+    if (!STORED_SET_REGIONS.includes(region)) continue;
+    if (!stored[region]) {
+      throw new Error(
+        `No stored ${region.toUpperCase()} on-sale set; run priceScope.js remember --regions ${region} after a refresh`
+      );
+    }
+    sets[region] = stored[region];
+  }
   const payload = { generatedAt: new Date().toISOString(), regions: selected, sets };
   if (output) {
     fs.writeFileSync(path.resolve(output), JSON.stringify(payload));
@@ -212,7 +258,39 @@ async function snapshot({ folder = ROOT, regions = KNOWN_REGIONS, output } = {})
   return payload;
 }
 
-async function diff({ folder = ROOT, regions = KNOWN_REGIONS, beforeFile, output } = {}) {
+/**
+ * Seed/refresh the persisted on-sale sets (EU) from a live query. Called after
+ * scheduled refreshes so the next probe refresh has a "before" baseline.
+ */
+async function remember({
+  folder = ROOT,
+  regions = STORED_SET_REGIONS,
+  fetchEu = fetchEuSaleNsuids,
+  log = () => {},
+} = {}) {
+  const selected = (regions || []).filter((region) => STORED_SET_REGIONS.includes(region));
+  if (!selected.length) {
+    console.log("Nothing to remember for the selected regions");
+    return {};
+  }
+  const sets = {};
+  if (selected.includes("eu")) sets.eu = await fetchEu({ log });
+  writeStoredSets(folder, sets);
+  console.log(
+    `Remembered on-sale sets: ${Object.entries(sets)
+      .map(([region, ids]) => `${region}=${ids.length}`)
+      .join(", ")}`
+  );
+  return sets;
+}
+
+async function diff({
+  folder = ROOT,
+  regions = KNOWN_REGIONS,
+  beforeFile,
+  output,
+  fetchEu = fetchEuSaleNsuids,
+} = {}) {
   const selected = (regions || []).filter((region) => KNOWN_REGIONS.includes(region));
   if (!selected.length) throw new Error("No known regions selected");
   if (!beforeFile) throw new Error("--before file is required");
@@ -220,8 +298,12 @@ async function diff({ folder = ROOT, regions = KNOWN_REGIONS, beforeFile, output
   const after = await regionOnSaleSets({
     membership: readMembership(folder),
     regions: selected,
+    fetchEu,
     log: (message) => console.error(message),
   });
+  // Diff computes the post-scrape live sets (including EU); remember them so
+  // the next snapshot starts from this state.
+  writeStoredSets(folder, after);
   const { added, nsuids } = diffAdded(before, after, selected);
   const payload = {
     generatedAt: new Date().toISOString(),
@@ -267,13 +349,22 @@ async function main(argv = process.argv.slice(2)) {
     await snapshot({ folder, regions, output: args.output });
     return;
   }
+  if (action === "remember") {
+    await remember({
+      folder,
+      regions,
+      log: (message) => console.error(message),
+    });
+    return;
+  }
   if (action === "diff") {
     await diff({ folder, regions, beforeFile: args.before, output: args.output });
     return;
   }
   console.error(
     "Usage: node priceScope.js snapshot --regions us,eu --output before.json\n" +
-      "       node priceScope.js diff --before before.json --regions us,eu --output scope.json"
+      "       node priceScope.js diff --before before.json --regions us,eu --output scope.json\n" +
+      "       node priceScope.js remember --regions eu"
   );
   process.exit(1);
 }
@@ -290,17 +381,21 @@ module.exports = {
   EU_SALE_FQ,
   KNOWN_REGIONS,
   MEMBERSHIP_REGIONS,
+  STORED_SET_REGIONS,
   normalizeNsuid,
   pickEuKey,
   parseRegions,
   setsFromMembership,
   fetchEuSaleNsuids,
   readMembership,
+  readStoredSets,
+  writeStoredSets,
   regionOnSaleSets,
   diffAdded,
   readBefore,
   lookupAddedTitles,
   snapshot,
+  remember,
   diff,
   main,
 };

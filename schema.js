@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS refresh_log(
   price_groups TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS refresh_log_time ON refresh_log(started);
+
+CREATE TABLE IF NOT EXISTS on_sale_sets(
+  region TEXT PRIMARY KEY,
+  nsuids TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+) WITHOUT ROWID;
 `;
 
 const GAMES = `
