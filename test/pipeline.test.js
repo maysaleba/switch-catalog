@@ -813,12 +813,30 @@ test("Switch home summary includes the latest released games for both platforms"
   const cards = [
     { Title: "Older Switch", Slug: "older-switch", platform: "Nintendo Switch", ReleaseDate: "2025-01-01", Popularity: 10 },
     { Title: "Latest Switch", Slug: "latest-switch", platform: "Nintendo Switch", ReleaseDate: "2026-01-01", Popularity: 20 },
+    { Title: "Recent Switch DLC", Slug: "recent-switch-dlc", platform: "Nintendo Switch", ReleaseDate: "2026-03-01", ESRBRating: "DLC", Popularity: 40 },
+    { Title: "Recent Switch Collection", Slug: "recent-switch-bundle", platform: "Nintendo Switch", ReleaseDate: "2026-04-01", ESRBRating: "ROM Bundle", Popularity: 50 },
     { Title: "Latest Switch 2", Slug: "latest-switch-2", platform: "Nintendo Switch 2", ReleaseDate: "2026-02-01", Popularity: 30 },
+    { Title: "Recent Switch 2 DLC", Slug: "recent-switch-2-dlc", platform: "Nintendo Switch 2", ReleaseDate: "2026-03-02", ESRBRating: "Individual", Popularity: 50 },
+    { Title: "Recent Switch 2 Bundle", Slug: "recent-switch-2-bundle", platform: "Nintendo Switch 2", ReleaseDate: "2026-04-02", ESRBRating: "Bundle", Popularity: 60 },
     { Title: "Upcoming Switch 2", Slug: "upcoming-switch-2", platform: "Nintendo Switch 2", ReleaseDate: "2999-01-01", Popularity: 100 },
   ];
 
-  const home = exportSwitch.homeSummary(cards, [], 6);
+  const saleCards = cards.map((card, index) => ({
+    ...card,
+    SaleStarted: "2026-12-01",
+    SCORE: 70 + index,
+  }));
+  const home = exportSwitch.homeSummary(cards, saleCards, 6);
 
-  assert.deepEqual(home.latestSwitch.map((row) => row.Slug), ["latest-switch", "older-switch"]);
-  assert.deepEqual(home.latestSwitch2.map((row) => row.Slug), ["latest-switch-2"]);
+  assert.deepEqual(home.latestSwitch.map((row) => row.Slug), [
+    "recent-switch-bundle", "latest-switch", "older-switch",
+  ]);
+  assert.deepEqual(home.latestSwitch2.map((row) => row.Slug), [
+    "recent-switch-2-bundle", "latest-switch-2",
+  ]);
+  for (const list of [home.trending, home.new, home.latestSwitch, home.latestSwitch2]) {
+    assert.equal(list.some((row) => ["INDIVIDUAL", "DLC"].includes(row.ESRBRating)), false);
+  }
+  assert.ok(home.trending.some((row) => row.ESRBRating === "ROM Bundle"));
+  assert.ok(home.new.some((row) => row.ESRBRating === "Bundle"));
 });

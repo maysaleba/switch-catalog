@@ -222,11 +222,18 @@ function uniqueByTitle(cards) {
   });
 }
 
+function isExcludedHomeCard(card) {
+  const type = String(card?.ESRBRating || card?.dlcType || "").trim().toUpperCase();
+  // The card renderer uses both labels for downloadable-content entries.
+  return ["INDIVIDUAL", "DLC"].includes(type);
+}
+
 function latestReleaseOrder(cards, platform, now = new Date()) {
   const nowTime = now.getTime();
   return uniqueByTitle(cards.filter((card) => {
     const releaseTime = new Date(card?.ReleaseDate).getTime();
-    return card?.platform === platform && Number.isFinite(releaseTime) && releaseTime <= nowTime;
+    return card?.platform === platform && !isExcludedHomeCard(card)
+      && Number.isFinite(releaseTime) && releaseTime <= nowTime;
   }).sort((a, b) => {
     const releaseDifference = new Date(b.ReleaseDate) - new Date(a.ReleaseDate);
     return releaseDifference || popularityValue(b) - popularityValue(a);
@@ -237,9 +244,11 @@ function homeSummary(cards, onSaleCards = cards, count = HOME_PREVIEW_COUNT) {
   const onSale = onSaleCards.filter(isValidSale);
   // Trending matches the website's Popular sort across every priced game, so
   // off-sale games can trend too and the /switch?show=all list agrees.
-  const trending = uniqueByTitle(popularOrder(cards)).slice(0, count);
+  const eligibleCards = cards.filter((card) => !isExcludedHomeCard(card));
+  const trending = uniqueByTitle(popularOrder(eligibleCards)).slice(0, count);
   const fresh = uniqueByTitle(
     [...onSale]
+      .filter((card) => !isExcludedHomeCard(card))
       .filter(hasReviewScore)
       .sort((a, b) => new Date(b.SaleStarted) - new Date(a.SaleStarted) || b.SCORE - a.SCORE)
   ).slice(0, count);
