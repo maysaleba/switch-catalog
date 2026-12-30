@@ -86,7 +86,7 @@ test("PH merge keeps prior fields, tracks membership, and drops cached PH prices
   assert.equal(first.prices, undefined);
   assert.equal(first.ph_price_checked_at, undefined);
   const second = master.find((row) => row.nsuid_as === "2");
-  assert.equal(second.active_in_base, false);
+  assert.equal(second.active_in_base, true);
 });
 
 // ---------------- EU ----------------

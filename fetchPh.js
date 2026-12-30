@@ -141,7 +141,7 @@ async function fetchPHCatalog({ includeAllLanguages = false, all = false } = {})
   return { fetched, received, missingId, filteredLanguage };
 }
 
-function mergePhRows(priorRows, fetched, now, { all = false } = {}) {
+function mergePhRows(priorRows, fetched, now) {
   const previousById = new Map(
     priorRows.filter((row) => row?.nsuid_as).map((row) => [String(row.nsuid_as), row])
   );
@@ -169,7 +169,11 @@ function mergePhRows(priorRows, fetched, now, { all = false } = {}) {
     }
     delete merged.ph_price_checked_at;
 
-    merged.active_in_base = all ? (fresh ? true : old.active_in_base === true) : Boolean(fresh?.ph_on_sale);
+    // The PH fetch covers the whole catalogue, so a fetched row is active
+    // regardless of sale state (sticky like us/jp/hk). Reset it to sale-only
+    // and every non-sale PH backfill row loses its active flag on the next
+    // normal scrape, dropping PH-only titles from the merged output.
+    merged.active_in_base = fresh ? true : old.active_in_base === true;
     merged.first_seen_at = old.first_seen_at || now;
     merged.last_seen_at = fresh ? now : old.last_seen_at || now;
     merged.last_checked_at = fresh ? now : old.last_checked_at || now;
@@ -187,7 +191,7 @@ async function run({ folder = ROOT, started = new Date().toISOString(), includeA
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "as");
-    const { master, currentNsuids } = mergePhRows(prior, fetched, started, { all });
+    const { master, currentNsuids } = mergePhRows(prior, fetched, started);
     const result = catalogDb.saveRegionSnapshot(db, "as", master, {
       started,
       generated: started,
