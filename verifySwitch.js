@@ -9,7 +9,7 @@ const zlib = require("zlib");
 const Database = require("better-sqlite3");
 
 const ROOT = path.resolve(__dirname, ".switch-catalog");
-const { BUCKETS, switchListFiles } = require("./exportSwitch");
+const { BUCKETS, switchListFiles, hasPriceData } = require("./exportSwitch");
 
 function readGzipJson(file) {
   return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString("utf8"));
@@ -42,7 +42,14 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     }
   }
 
-  const required = ["catalog.json.gz", "first.json.gz", "home.json.gz", "status.json.gz", "meta.json.gz"];
+  const required = [
+    "catalog.json.gz",
+    "catalog-all.json.gz",
+    "first.json.gz",
+    "home.json.gz",
+    "status.json.gz",
+    "meta.json.gz",
+  ];
   for (const name of required) {
     const file = path.join(dataDir, name);
     if (!fs.existsSync(file)) failures.push(`missing ${name}`);
@@ -63,6 +70,20 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     const slugs = new Set(catalog.map((card) => card.Slug));
     if (slugs.size !== catalog.length) failures.push("catalog has duplicate slugs");
     report.push(`ok catalog.json.gz: ${catalog.length} cards`);
+  }
+
+  const allCatalogFile = path.join(dataDir, "catalog-all.json.gz");
+  let allCatalog = [];
+  if (fs.existsSync(allCatalogFile)) {
+    allCatalog = readGzipJson(allCatalogFile);
+    if (!Array.isArray(allCatalog) || !allCatalog.length) {
+      failures.push("catalog-all is empty or invalid");
+      allCatalog = [];
+    } else {
+      const slugs = new Set(allCatalog.map((card) => card.Slug));
+      if (slugs.size !== allCatalog.length) failures.push("catalog-all has duplicate slugs");
+      report.push(`ok catalog-all.json.gz: ${allCatalog.length} cards`);
+    }
   }
 
   const firstFile = path.join(dataDir, "first.json.gz");
@@ -137,6 +158,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
   }
 
   let total = 0;
+  let pricedTotal = 0;
   const bucketSlugs = new Set();
   let missingBuckets = 0;
   for (let i = 0; i < BUCKETS; i++) {
@@ -155,11 +177,19 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
       if (!item?.Slug) failures.push(`bucket ${i} item missing Slug`);
       else if (bucketSlugs.has(item.Slug)) failures.push(`duplicate slug across buckets: ${item.Slug}`);
       else bucketSlugs.add(item.Slug);
+      if (hasPriceData(item)) pricedTotal++;
     }
   }
   if (missingBuckets) failures.push(`missing ${missingBuckets} bucket files`);
   if (total !== count) failures.push(`bucket total ${total} != snapshot ${count}`);
-  report.push(`ok buckets: ${BUCKETS - missingBuckets}/${BUCKETS} files, ${total} records`);
+  report.push(`ok buckets: ${BUCKETS - missingBuckets}/${BUCKETS} files, ${total} records (${pricedTotal} priced)`);
+  for (const card of allCatalog) {
+    if (!bucketSlugs.has(card.Slug)) failures.push(`catalog-all card not in buckets: ${card.Slug}`);
+    else if (!hasPriceData(card)) failures.push(`catalog-all has unpriced card: ${card.Slug}`);
+  }
+  if (allCatalog.length && allCatalog.length !== pricedTotal) {
+    failures.push(`catalog-all ${allCatalog.length} != priced ${pricedTotal}`);
+  }
 
   return { failures, report, count };
 }

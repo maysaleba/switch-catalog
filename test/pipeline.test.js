@@ -632,6 +632,18 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
         nsuid_us: "70010000000003",
         active_in_base: true,
       },
+      {
+        title: "Delta Game",
+        urlKey: "delta-game-switch",
+        platform: "Nintendo Switch",
+        url: "/delta-game",
+        genres: ["Action"],
+        publisher: "Pub",
+        releaseDate: "2025-04-01T00:00:00.000Z",
+        imageSquare: "https://img/d.jpg",
+        nsuid_us: "70010000000004",
+        active_in_base: true,
+      },
     ])
   );
 
@@ -641,6 +653,11 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
     [
       { key: "alpha-game-switch", prices: { US: price(), PH: price({ sale: "100", sale_currency: "PHP", regular_currency: "PHP" }) } },
       { key: "beta-game-switch", prices: { US: price() } },
+      // Off-sale game with a cached regular price: listable, never on sale.
+      {
+        key: "delta-game-switch",
+        prices: { US: price({ sale: "", sale_currency: "", sale_start: "", sale_end: "" }) },
+      },
     ],
     NOW.toISOString()
   );
@@ -682,10 +699,11 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   close(conn);
 
   const built = buildWebsite.build({ folder, entriesPath, now: NOW });
-  assert.equal(built.count, 3);
+  assert.equal(built.count, 4);
   const exported = exportSwitch.exportData(built.output, dataDir);
-  assert.equal(exported.count, 3);
+  assert.equal(exported.count, 4);
   assert.equal(exported.onSaleCount, 2);
+  assert.equal(exported.unpricedCount, 1);
   const verified = verifySwitch.verify({ folder, dataDir });
   assert.deepEqual(verified.failures, []);
 
@@ -704,7 +722,7 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   const bucketItems = bucketFiles.flatMap((name) =>
     JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dataDir, name))).toString("utf8"))
   );
-  assert.equal(bucketItems.length, 3);
+  assert.equal(bucketItems.length, 4);
   const alphaBucket = bucketItems.find((row) => row.Slug === "alpha-game-switch");
   assert.deepEqual(alphaBucket.screenshots, [
     "https://assets.nintendo.com/image/upload/q_auto/f_auto/dpr_2.0/store/software/switch/70010000000001/shot-a",
@@ -713,8 +731,24 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   assert.equal(alphaBucket.onSale, true);
   assert.equal(bucketItems.find((row) => row.Slug === "beta-game-switch").description, "");
   assert.deepEqual(bucketItems.find((row) => row.Slug === "beta-game-switch").screenshots, []);
-  // Off-sale games live only in the detail buckets with the no-deal sentinel.
+  // Off-sale games stay out of the deal catalog but priced ones ship in
+  // catalog-all.json.gz so website search can find them. Games with no price
+  // data anywhere (delisted titles) stay out of both and only live in buckets.
   assert.equal(catalog.some((row) => row.Slug === "gamma-game-switch"), false);
+  assert.equal(catalog.some((row) => row.Slug === "delta-game-switch"), false);
+  const allCatalog = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "catalog-all.json.gz"))).toString("utf8")
+  );
+  assert.equal(allCatalog.length, 3);
+  const deltaList = allCatalog.find((row) => row.Slug === "delta-game-switch");
+  assert.ok(deltaList);
+  assert.equal(deltaList.SaleStarted, rowBuilder.NO_SALE_START);
+  assert.equal(deltaList.SalePrice, "100");
+  assert.equal(deltaList.Price, "100");
+  assert.equal(deltaList.onSale, undefined);
+  assert.equal(deltaList.screenshots, undefined);
+  assert.equal(deltaList.description, undefined);
+  assert.equal(allCatalog.some((row) => row.Slug === "gamma-game-switch"), false);
   const gammaBucket = bucketItems.find((row) => row.Slug === "gamma-game-switch");
   assert.ok(gammaBucket);
   assert.equal(gammaBucket.onSale, false);
@@ -724,6 +758,10 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   assert.equal(gammaBucket.Price, "");
   assert.equal(gammaBucket.description, "Archived game without a current discount.");
   assert.deepEqual(gammaBucket.screenshots, []);
+  // Unpriced cards have no region numeric price at all.
+  assert.equal(exportSwitch.hasPriceData(gammaBucket), false);
+  assert.equal(exportSwitch.hasPriceData(deltaList), true);
+  assert.equal(exportSwitch.hasPriceData({ SalePrice: "0" }), true);
   const status = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "status.json.gz"))).toString("utf8")
   );

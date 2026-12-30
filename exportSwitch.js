@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * Export the Switch website database into static gzipped files:
- *   catalog.json.gz  - all current sale cards
- *   first.json.gz    - top preview cards for first paint
- *   {bucket}.json.gz - individually addressable detail buckets
- *   status.json.gz   - slug -> {country: low status}
+ *   catalog.json.gz     - all current sale cards
+ *   catalog-all.json.gz - every card (on sale and off sale) for website search
+ *   first.json.gz       - top preview cards for first paint
+ *   {bucket}.json.gz    - individually addressable detail buckets
+ *   status.json.gz      - slug -> {country: low status}
  */
 
 const fs = require("fs");
@@ -89,6 +90,44 @@ function isOnSaleCard(card) {
   if (card?.onSale === true) return true;
   if (card?.onSale === false) return false;
   return Boolean(card?.SaleStarted) && isDealCard(card);
+}
+
+// Every region price field rowBuilder writes (SalePrice is the US field).
+const PRICE_FIELDS = [
+  "SalePrice",
+  "CanadaPrice",
+  "SwitzerlandPrice",
+  "PeruPrice",
+  "AustraliaPrice",
+  "ColombiaPrice",
+  "SouthafricaPrice",
+  "BrazilPrice",
+  "NorwayPrice",
+  "PolandPrice",
+  "NewZealandPrice",
+  "MexicoPrice",
+  "HongKongPrice",
+  "KoreaPrice",
+  "JapanPrice",
+  "SingaporePrice",
+  "MalaysiaPrice",
+  "ThailandPrice",
+  "PhilippinesPrice",
+  "ArgentinaPrice",
+];
+
+// A card is listable when at least one region has a numeric price. Free games
+// carry "0" and stay listable; delisted/unavailable products with every field
+// empty would otherwise render a pointless "₱--" card.
+function hasPriceData(card) {
+  for (const field of PRICE_FIELDS) {
+    const raw = card?.[field];
+    if (raw == null) continue;
+    const text = String(raw).trim();
+    if (text === "") continue;
+    if (Number.isFinite(Number(text))) return true;
+  }
+  return false;
 }
 
 function platformMatches(card, route) {
@@ -208,16 +247,24 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
   for (const card of sorted) {
     buckets[bucketForSlug(card.Slug, bucketCount)].push(card);
   }
-  // List files stay deals-only: the default no-deal pages live in the detail
-  // buckets. Screenshots, descriptions, and the onSale flag are bucket-only so
+  // The deal lists (catalog.json.gz, chunks, home summary) stay deals-only so
+  // browsing never pays for off-sale cards. catalog-all.json.gz additionally
+  // carries every off-sale card so website search can find games that are not
+  // on sale. Screenshots, descriptions, and the onSale flag are bucket-only so
   // list payloads stay small.
+  const stripListCard = ({ screenshots, description, onSale, ...card }) => card;
   const onSaleCards = sorted.filter(isOnSaleCard);
-  const listCards = onSaleCards.map(({ screenshots, description, onSale, ...card }) => card);
+  const listCards = onSaleCards.map(stripListCard);
+  // Off-sale cards without any price data (delisted titles, unpriced DLC) are
+  // not listable; they stay reachable through their detail bucket.
+  const allListCards = sorted.filter(hasPriceData).map(stripListCard);
+  const unpricedCount = sorted.length - allListCards.length;
 
   destination = path.resolve(destination);
   fs.mkdirSync(destination, { recursive: true });
   const temp = fs.mkdtempSync(path.join(destination, ".export-"));
   try {
+    const allCatalogBytes = writeGzip(path.join(temp, "catalog-all.json.gz"), allListCards);
     const sizes = buckets.map((items, index) => writeGzip(path.join(temp, `${index}.json.gz`), items));
     const preview = firstPage(listCards).slice(0, firstCount);
     const firstBytes = writeGzip(path.join(temp, "first.json.gz"), preview);
@@ -238,14 +285,14 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
     for (const name of fs.readdirSync(temp)) {
       fs.renameSync(path.join(temp, name), path.join(destination, name));
     }
-    const total = catalogBytes + firstBytes + homeBytes + sizes.reduce((sum, size) => sum + size, 0);
+    const total = catalogBytes + allCatalogBytes + firstBytes + homeBytes + sizes.reduce((sum, size) => sum + size, 0);
     console.log(
-      `${sorted.length} games (${onSaleCards.length} on sale). catalog=${catalogBytes} first=${firstBytes} home=${homeBytes} ` +
+      `${sorted.length} games (${onSaleCards.length} on sale, ${unpricedCount} unpriced). catalog=${catalogBytes} allCatalog=${allCatalogBytes} first=${firstBytes} home=${homeBytes} ` +
         `chunks=${lists.files.size} (${chunkBytes} bytes) meta=${metaBytes} ` +
         `median=${sizes.slice().sort((a, b) => a - b)[Math.floor(bucketCount / 2)]} max=${Math.max(...sizes)} ` +
         `total=${total} bytes`
     );
-    return { count: sorted.length, onSaleCount: onSaleCards.length, catalogBytes, firstBytes, homeBytes, chunkBytes, metaBytes, total, buckets: bucketCount };
+    return { count: sorted.length, onSaleCount: onSaleCards.length, unpricedCount, catalogBytes, allCatalogBytes, firstBytes, homeBytes, chunkBytes, metaBytes, total, buckets: bucketCount };
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -287,6 +334,8 @@ module.exports = {
   bucketForSlug,
   isDealCard,
   isOnSaleCard,
+  hasPriceData,
+  PRICE_FIELDS,
   scoreValue,
   popularityValue,
   sortStorage,

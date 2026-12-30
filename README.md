@@ -98,14 +98,15 @@ node migration/verifyMerge.js --fresh tmp-check/merged_enriched.json
 ## Pricing, lowest prices, reference data, and popularity
 
 ```powershell
-node getPrices.js all                       # or us | eu | asia
-node getPrices.js all --only-missing        # skip countries that already have a cached regular price
+node getPrices.js all                       # cache-first: fetch only missing rows and on-sale titles
+node getPrices.js all --only-missing        # cache-first, narrow: only rows with no regular price (null/missing)
+node getPrices.js all --refresh-all         # re-fetch every title (old unscoped behavior)
 node trackLowest.js
 node importReference.js
 node popularity.js                          # uses GCP_SERVICE_ACCOUNT_JSON, GA_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS
 ```
 
-- `getPrices.js` reads `output/merged_enriched.json` and the previous cache from `prices.sqlite`, reuses cached prices while `sale_end` is active, fetches missing/expired countries for the selected group, then replaces the current cache and appends offer observations. With `--scope <file>` it only fetches entries whose any regional NSUID is in the scope's `nsuids` list (all applicable countries per group); unscoped runs keep the previous behavior. With `--only-missing` it skips any country that already has a cached regular price (still honoring `--scope`, so a scoped delta refresh always fetches).
+- `getPrices.js` reads `output/merged_enriched.json` and the previous cache from `prices.sqlite`, reuses cached prices while `sale_end` is active, then replaces the current cache and appends offer observations. **Cache-first by default**: a country is only fetched when it has no cached price row yet, or the title is in the latest scraper run's on-sale membership for that region (`catalog.sqlite`), so non-sale regular prices stay cached and no longer get re-fetched on every run. `--only-missing` narrows this to rows with no regular price (skipping the on-sale refresh); `--refresh-all` disables the cache short-cut and re-fetches every entry. With `--scope <file>` it only fetches entries whose any regional NSUID is in the scope's `nsuids` list (all applicable countries per group); `--scope` always fetches the scoped titles regardless of cache.
 - `trackLowest.js` reads `prices.sqlite` + `lowest.sqlite`, fetches USD→PHP FX rates, applies the `global_php_v5` status rules (including excluded countries and Argentina ARS tax), saves `lowest.sqlite`, and writes `output/current_sale_status.json`.
 - `importReference.js` replaces `hltb.sqlite` / `metacritic.sqlite` from `hltb.json` and `metacritic_switch.csv` at the repository root (override with `--hltb` / `--metacritic`), preserving source row order for tie-breaking.
 - `popularity.js` fetches GA4 views for Switch game pages (last URL segment) and caches them in `popularity.sqlite` with a fetch timestamp; consumers ignore a cache older than 24 hours.
@@ -146,7 +147,7 @@ Notes:
 - **US** Algolia caps pagination at 1,000 hits per query, so `--all` recursively partitions the index with facet filters until each leaf is <=1,000 hits, and maps `price.discounted`/`topLevelFilters` into `us_on_sale`. The prefix-sharded sale scraper is unchanged for normal runs.
 - **JP** `--all` retires `isSale=true`; backfilled JP rows are stored with `jp_on_sale = 0` until a normal sale scrape marks them discounted.
 - **HK** has no full listing; HK titles are linked through the cross-region merge.
-- `getPrices.js --only-missing` avoids re-fetching existing regular prices; sale-triggered runs still use `--scope` so newly discounted titles are refreshed.
+- `getPrices.js --only-missing` avoids re-fetching existing regular prices; sale-triggered runs still use `--scope` so newly discounted titles are refreshed. On the workflow, the default cache-first behavior covers this: newly backfilled titles (no cached row) are priced while existing regular prices are reused, and `refresh_prices=true` switches to `--refresh-all`.
 
 ## Sale-count probes
 
@@ -227,6 +228,7 @@ node verifySwitch.js --output output/switch-data
 Every active entry becomes a game page: the **no-deal state is the default** and only games the latest scraper runs still list as on sale carry sale prices. A game is on sale when its cached price is currently discounted **and** its NSUID is in the latest completed run's `on_sale` membership for that region (`catalogDb.getLatestMembership`). `SaleEnds`/`SaleStarted`/`PercentOff` are computed from those membership-confirmed active prices only, so early-ended sales drop prices immediately and expired regional windows are ignored. Off-sale cards keep `SaleStarted: "0000-00-00"`, `PercentOff: ""`, and `onSale: false`, but still carry the cached **regular** prices in the region fields (`SalePrice`, `CanadaPrice`, ...), `Price`/`Currency`, so the website can rank the regular prices on a no-deal page. Cards also carry `RegularPrices`: a `country → regular price` map for the countries currently on sale, so the website can strike each region's own regular price instead of the single `Price`/`Currency` fallback (regions not on sale already hold their regular price in their region price field).
 
 - `catalog.json.gz` — all current sale cards (on-sale only; list payloads stay deals-only)
+- `catalog-all.json.gz` — every priced card (on sale and off sale) without the bucket-only fields; loaded by the website's "All games" toggle and search so off-sale games are searchable. Cards with no price in any region (delisted/unavailable products, unpriced DLC) stay out of the list and are reachable only through their detail bucket
 - `first.json.gz` — 40-card preview ordered by popularity then score
 - `home.json.gz` — compact home page summary: `{count, trending, new}` (6 cards each) so the home page does not need the full catalog
 - `popular-*.json.gz` / `new-discounts-*.json.gz` — 400-card chunks for the `/switch` list in Popular / New Discounts order; each card embeds its `LowStatuses` so the default views skip `status.json.gz`
@@ -235,7 +237,7 @@ Every active entry becomes a game page: the **no-deal state is the default** and
 - `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512, holding **every** game (on sale and off sale). Each card carries its US gallery `screenshots` (Nintendo asset URLs), EU listing `description`, and `onSale` flag, all kept out of the list, chunk, and home files so those stay small
 - `status.json.gz` — slug → `{country: low status}` (on-sale slugs)
 
-`verifySwitch.js` checks the database, that the catalog is on-sale only, and the bucket total against the archive count before publishing.
+`verifySwitch.js` checks the database, that the catalog is on-sale only while `catalog-all.json.gz` holds every priced card, and the bucket total against the archive count before publishing.
 
 ## GitHub Actions workflow
 
@@ -252,7 +254,7 @@ It also accepts a `probe_first` boolean input (default `false`). When `true`, th
 
 In probe mode the changed regions decide the scope; the `price_group` input is ignored. Sale-changed regions run their normal sale scraper (`fetchUs.js`, `fetchEu.js`, `fetchPh.js`, `fetchJp.js`, `fetchHk.js`). Catalog-changed regions run the **all-catalog backfill** instead (`fetchUs.js --all`, `fetchEu.js --all`, `fetchPh.js --all --include-all-languages`, `fetchJp.js --all`), which fills new non-sale titles while preserving each row's real on-sale flag (`on_sale = 0` for regular titles). Merge, lowest tracking, reference import, popularity, build/export, backup, and deploy still run for the whole dataset (unchanged regions keep their prior data and cached prices). A refresh run follows up with a post-scrape `probeTotals.js` for the sale-scraped regions and `probeTotals.js --catalog` for the catalog-scraped regions so the stored baselines reflect the state that was actually published. Playwright Chromium is installed for `all`, `asia`, or any `probe_first` run (the JP probes use it).
 
-Probe-mode price fetches are additionally limited to the **delta**: before the scrapers run, `priceScope.js snapshot` stores each changed sale region's on-sale NSUID set (`catalog.sqlite` membership for us/jp/hk/as; a EU Solr query with `price_has_discount_b:true` for eu); after the scrape and merge, `priceScope.js diff` writes the newly added NSUIDs to `$RUNNER_TEMP/price-scope.json`, and `getPrices.js all --scope <file>` fetches only those titles across every applicable country (so a +1 US title costs ~14 country requests instead of the whole US group). Catalog-changed regions additionally run `getPrices.js <group> --only-missing`, which prices only entries that lack a cached regular price (the newly backfilled titles). If the snapshot or diff fails, the run warns and falls back to the region-group price fetch. Scheduled `price_group` runs stay unscoped and unchanged.
+Probe-mode price fetches are additionally limited to the **delta**: before the scrapers run, `priceScope.js snapshot` stores each changed sale region's on-sale NSUID set (`catalog.sqlite` membership for us/jp/hk/as; a EU Solr query with `price_has_discount_b:true` for eu); after the scrape and merge, `priceScope.js diff` writes the newly added NSUIDs to `$RUNNER_TEMP/price-scope.json`, and `getPrices.js all --scope <file>` fetches only those titles across every applicable country (so a +1 US title costs ~14 country requests instead of the whole US group). If the snapshot or diff fails, the run warns and falls back to the region-group price fetch. Scheduled `price_group` runs are **cache-first** (`getPrices.js <group>`): cached regular prices are reused and only uncached rows plus currently on-sale titles are fetched, so newly backfilled titles are priced without re-checking the whole catalog. Dispatch with the `refresh_prices` input set to `true` to force a full re-fetch (`--refresh-all`).
 
 ### External cron (cron-job.org)
 
