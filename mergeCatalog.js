@@ -504,6 +504,7 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
     if (getUrlKey(row) === "english-pokemon-firered-version-switch") {
       row.urlKey = "pokemon-firered-version-switch";
       row.title = "Pokémon FireRed Version";
+      row.url = "/us/store/products/pokemon-firered-version-switch/";
     }
   }
 

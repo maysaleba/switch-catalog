@@ -408,4 +408,5 @@ test("merge FireRed English listing and drop other language variants", () => {
   assert.equal(games[0].nsuid_eu, "70010000118614");
   assert.equal(games[0].nsuid_hk, "70010000118616");
   assert.equal(games[0].nsuid_as, "70010000118617");
+  assert.equal(games[0].url, "/us/store/products/pokemon-firered-version-switch/");
 });
