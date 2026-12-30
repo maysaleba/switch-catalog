@@ -213,6 +213,14 @@ function hasCachedPrice(entry, country) {
   return Boolean(p && typeof p === "object");
 }
 
+/** True when the cached row carries either a regular or a sale price. */
+function hasAnyPrice(entry, country) {
+  const p = entry?.prices?.[country];
+  if (!p || typeof p !== "object") return false;
+  const present = (v) => v != null && String(v).trim() !== "";
+  return present(p.regular) || present(p.sale);
+}
+
 /** Latest on-sale membership per region from catalog.sqlite (null when absent). */
 function loadMembership(folder) {
   const catalogFile = path.join(folder, FILES.catalog);
@@ -253,12 +261,15 @@ function buildCountryBatches(entries, {
   let skippedExisting = 0;
 
   // Cache-first: by default fetch a country only when it has no cached price
-  // row yet, or the title is currently on sale (so sale prices stay fresh).
+  // row yet, or the title is currently on sale and the cached row holds a
+  // price worth refreshing. Rows that already answered "no price here" (both
+  // regular and sale empty) are skipped even for on-sale titles.
   // --only-missing narrows this to rows with no regular price (missing/null),
   // skipping the on-sale refresh; --refresh-all disables the cache short-cut.
   const cacheIsSufficient = (entry, country) => {
     if (onlyMissing) return hasKnownRegular(entry, country);
     if (!hasCachedPrice(entry, country)) return false;
+    if (!hasAnyPrice(entry, country)) return true;
     const region = COUNTRY_REGION[country];
     if (!region) return true;
     return regionOnSale(entry, region, membership) !== true;
@@ -533,6 +544,7 @@ module.exports = {
   entryNsuids,
   hasKnownRegular,
   hasCachedPrice,
+  hasAnyPrice,
   loadMembership,
   entryInScope,
   mergePriceMaps,

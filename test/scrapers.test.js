@@ -522,4 +522,26 @@ test("getPrices is cache-first by default and refreshes on-sale or with --refres
   });
   assert.equal(refreshAll.skippedExisting, 0);
   assert.equal(refreshAll.countryToIds.US.length, 3);
+
+  // A cached row with neither a regular nor a sale price already answered
+  // "no price here", so it is skipped even when the title is on sale.
+  const emptyRow = [
+    {
+      nsuid_us: "70010000000004",
+      active_in_base: true,
+      prices: { US: { regular: null, sale: null, sale_end: null } },
+    },
+  ];
+  const emptyOnSale = getPrices.buildCountryBatches(emptyRow, {
+    groupArg: "us",
+    membership: { us: new Set(["70010000000004"]) },
+  });
+  assert.equal(emptyOnSale.skippedExisting, 1);
+  assert.equal(emptyOnSale.countryToIds.US, undefined);
+  // --refresh-all still re-checks it.
+  const emptyRefresh = getPrices.buildCountryBatches(emptyRow, {
+    groupArg: "us",
+    refreshAll: true,
+  });
+  assert.deepEqual(emptyRefresh.countryToIds.US, ["70010000000004"]);
 });
