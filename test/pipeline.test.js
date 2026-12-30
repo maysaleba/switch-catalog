@@ -840,3 +840,93 @@ test("Switch home summary includes the latest released games for both platforms"
   assert.ok(home.trending.some((row) => row.ESRBRating === "ROM Bundle"));
   assert.ok(home.new.some((row) => row.ESRBRating === "Bundle"));
 });
+
+test("Switch route chunks separate Switch 1 and Switch 2 while home totals include both", () => {
+  const switch1 = {
+    Slug: "switch-one-game", platform: "Nintendo Switch", Title: "Switch One",
+    SaleStarted: "2026-12-01", Popularity: 10,
+  };
+  const switch2 = {
+    Slug: "switch-two-game", platform: "Nintendo Switch 2", Title: "Switch Two",
+    SaleStarted: "2026-12-01", Popularity: 20,
+  };
+  const switch1OffSale = {
+    Slug: "switch-one-off-sale", platform: "Nintendo Switch", Title: "Switch One Off Sale",
+    SaleStarted: "0000-00-00", Popularity: 5,
+  };
+  const { files, meta } = exportSwitch.switchListFiles(
+    [switch1, switch2], {}, [switch1, switch2, switch1OffSale]
+  );
+
+  assert.deepEqual(files.get("popular-0.json.gz").map((row) => row.Slug), ["switch-one-game"]);
+  assert.deepEqual(files.get("switch2-popular-0.json.gz").map((row) => row.Slug), ["switch-two-game"]);
+  assert.deepEqual(
+    files.get("popular-all-0.json.gz").map((row) => row.Slug).sort(),
+    ["switch-one-game", "switch-one-off-sale"].sort()
+  );
+  assert.equal(meta.total, 1);
+  assert.equal(meta.switch2Total, 1);
+  assert.equal(meta.allTotal, 2);
+  assert.equal(meta.switch2AllTotal, 1);
+  assert.equal(meta.homeTotalAll, 3);
+});
+
+test("Switch home section chunks mirror the homepage lists for each section", () => {
+  const switch1Base = {
+    Slug: "switch1-base", Title: "Switch1 Base", platform: "Nintendo Switch",
+    ESRBRating: "GAME", SaleStarted: "2026-12-01", SCORE: "80",
+    ReleaseDate: "2020-01-01", Popularity: 50,
+  };
+  const switch1Dlc = {
+    Slug: "switch1-dlc", Title: "Switch1 DLC", platform: "Nintendo Switch",
+    ESRBRating: "DLC", SaleStarted: "2026-12-02", SCORE: "90",
+    ReleaseDate: "2020-05-01", Popularity: 99,
+  };
+  const switch2Bundle = {
+    Slug: "switch2-bundle", Title: "Switch2 Bundle", platform: "Nintendo Switch 2",
+    ESRBRating: "ROM Bundle", SaleStarted: "2026-12-03", SCORE: "",
+    ReleaseDate: "2020-03-01", Popularity: 40,
+  };
+  const switch2OffSale = {
+    Slug: "switch2-base-off", Title: "Switch2 Base Off", platform: "Nintendo Switch 2",
+    ESRBRating: "GAME", SaleStarted: "0000-00-00", SCORE: "",
+    ReleaseDate: "2020-06-01", Popularity: 10,
+  };
+  const switch2Upcoming = {
+    Slug: "switch2-upcoming", Title: "Switch2 Upcoming", platform: "Nintendo Switch 2",
+    ESRBRating: "GAME", SaleStarted: "0000-00-00", SCORE: "",
+    ReleaseDate: "2999-01-01", Popularity: 100,
+  };
+  const onSale = [switch1Base, switch1Dlc, switch2Bundle];
+  const all = [...onSale, switch2OffSale, switch2Upcoming];
+  const { files, meta } = exportSwitch.switchListFiles(onSale, {}, all);
+
+  // Combined trending spans Switch 1 + Switch 2, keeps off-sale priced games
+  // and bundles, and drops DLC markers.
+  assert.deepEqual(
+    files.get("home-trending-0.json.gz").map((row) => row.Slug),
+    ["switch2-upcoming", "switch1-base", "switch2-bundle", "switch2-base-off"]
+  );
+  assert.deepEqual(
+    files.get("home-new-discounts-0.json.gz").map((row) => row.Slug),
+    ["switch1-base"]
+  );
+  assert.deepEqual(
+    files.get("home-latest-switch-0.json.gz").map((row) => row.Slug),
+    ["switch1-base"]
+  );
+  assert.deepEqual(
+    files.get("home-latest-switch2-0.json.gz").map((row) => row.Slug),
+    ["switch2-base-off", "switch2-bundle"]
+  );
+  assert.equal(meta.homeTrendingTotal, 4);
+  assert.equal(meta.homeNewDiscountsTotal, 1);
+  assert.equal(meta.homeLatestSwitchTotal, 1);
+  assert.equal(meta.homeLatestSwitch2Total, 2);
+  for (const name of [
+    "home-trending-0.json.gz", "home-new-discounts-0.json.gz",
+    "home-latest-switch-0.json.gz", "home-latest-switch2-0.json.gz",
+  ]) {
+    assert.equal(exportSwitch.CHUNK_FILE_RE.test(name), true);
+  }
+});

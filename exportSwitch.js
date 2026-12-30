@@ -22,8 +22,9 @@ const CHUNK_SIZE = 400;
 // pages so the home Trending "See all" view loads fast; deeper pages use the
 // full catalog-all.json.gz on the website.
 const ALL_CHUNK_COUNT = 5;
-// Chunk files written by switchListFiles (deals + all-games popular chunks).
-const CHUNK_FILE_RE = /^(?:switch2-)?(?:popular(?:-all)?|new-discounts)-\d+\.json\.gz$/;
+// Chunk files written by switchListFiles (deals, all-games popular, and home
+// section chunks).
+const CHUNK_FILE_RE = /^(?:(?:switch2-)?(?:popular(?:-all)?|new-discounts)|home-(?:trending|new-discounts|latest-switch|latest-switch2))-\d+\.json\.gz$/;
 
 function bucketForSlug(slug, bucketCount = BUCKETS) {
   let hash = 0x811c9dc5;
@@ -137,7 +138,10 @@ function hasPriceData(card) {
 }
 
 function platformMatches(card, route) {
-  return String(card?.platform || "").toLowerCase().includes(route);
+  const platform = String(card?.platform || "").trim().toLowerCase();
+  if (route === "switch 2") return platform === "nintendo switch 2";
+  if (route === "switch") return platform === "nintendo switch";
+  return platform === route;
 }
 
 function chunks(rows, size = CHUNK_SIZE, maxChunks = Infinity) {
@@ -157,8 +161,8 @@ function popularCover(cards) {
   return best?.Image || null;
 }
 
-// Same lists as the website: /switch shows every active deal, /switch-2 only
-// "Nintendo Switch 2" rows. Chunk cards carry their per-country low statuses
+// Same lists as the website: /switch shows Nintendo Switch 1, /switch-2 shows
+// Nintendo Switch 2. Chunk cards carry their per-country low statuses
 // (LowStatuses) so the default list views never need status.json.gz.
 // `allCards` (every priced card) feeds the popular-all chunks used by the
 // website's "All games" view for the first few pages.
@@ -176,12 +180,23 @@ function switchListFiles(cards, status, allCards = cards) {
       files.set(`${prefix}-${index}.json.gz`, withStatus(part));
     });
   };
+  // Homepage Switch sections keep their own chunk families so the home "See
+  // all" views load 400-card chunks instead of the full catalogs.
+  const homeTrendingRows = homeTrendingList(allCards);
+  const homeNewDiscountRows = homeNewDiscountsList(deals);
+  const now = new Date();
+  const homeLatestSwitchRows = homeLatestList(allCards, "Nintendo Switch", now);
+  const homeLatestSwitch2Rows = homeLatestList(allCards, "Nintendo Switch 2", now);
   add("popular", popularOrder(switchRows));
   add("new-discounts", newDiscountsOrder(switchRows));
   add("switch2-popular", popularOrder(switch2Rows));
   add("switch2-new-discounts", newDiscountsOrder(switch2Rows));
   add("popular-all", popularOrder(allSwitchRows), ALL_CHUNK_COUNT);
   add("switch2-popular-all", popularOrder(allSwitch2Rows), ALL_CHUNK_COUNT);
+  add("home-trending", homeTrendingRows, ALL_CHUNK_COUNT);
+  add("home-new-discounts", homeNewDiscountRows, ALL_CHUNK_COUNT);
+  add("home-latest-switch", homeLatestSwitchRows, ALL_CHUNK_COUNT);
+  add("home-latest-switch2", homeLatestSwitch2Rows, ALL_CHUNK_COUNT);
   const countChunks = (rows) => Math.min(Math.ceil(rows.length / CHUNK_SIZE), ALL_CHUNK_COUNT);
   return {
     files,
@@ -190,8 +205,17 @@ function switchListFiles(cards, status, allCards = cards) {
       switch2Total: switch2Rows.length,
       allTotal: allSwitchRows.length,
       switch2AllTotal: allSwitch2Rows.length,
+      homeTotalAll: allCards.length,
       allChunkCount: countChunks(allSwitchRows),
       switch2AllChunkCount: countChunks(allSwitch2Rows),
+      homeTrendingTotal: homeTrendingRows.length,
+      homeTrendingChunkCount: countChunks(homeTrendingRows),
+      homeNewDiscountsTotal: homeNewDiscountRows.length,
+      homeNewDiscountsChunkCount: countChunks(homeNewDiscountRows),
+      homeLatestSwitchTotal: homeLatestSwitchRows.length,
+      homeLatestSwitchChunkCount: countChunks(homeLatestSwitchRows),
+      homeLatestSwitch2Total: homeLatestSwitch2Rows.length,
+      homeLatestSwitch2ChunkCount: countChunks(homeLatestSwitch2Rows),
       chunkSize: CHUNK_SIZE,
       cover: popularCover(allCards),
     },
@@ -228,7 +252,23 @@ function isExcludedHomeCard(card) {
   return ["INDIVIDUAL", "DLC"].includes(type);
 }
 
-function latestReleaseOrder(cards, platform, now = new Date()) {
+// Full home-section lists (used by the exported home chunks and sliced to the
+// preview count for home.json.gz).
+function homeTrendingList(cards) {
+  const eligibleCards = cards.filter((card) => !isExcludedHomeCard(card));
+  return uniqueByTitle(popularOrder(eligibleCards));
+}
+
+function homeNewDiscountsList(onSaleCards) {
+  return uniqueByTitle(
+    [...onSaleCards.filter(isValidSale)]
+      .filter((card) => !isExcludedHomeCard(card))
+      .filter(hasReviewScore)
+      .sort((a, b) => new Date(b.SaleStarted) - new Date(a.SaleStarted) || b.SCORE - a.SCORE)
+  );
+}
+
+function homeLatestList(cards, platform, now = new Date()) {
   const nowTime = now.getTime();
   return uniqueByTitle(cards.filter((card) => {
     const releaseTime = new Date(card?.ReleaseDate).getTime();
@@ -237,21 +277,19 @@ function latestReleaseOrder(cards, platform, now = new Date()) {
   }).sort((a, b) => {
     const releaseDifference = new Date(b.ReleaseDate) - new Date(a.ReleaseDate);
     return releaseDifference || popularityValue(b) - popularityValue(a);
-  })).slice(0, HOME_PREVIEW_COUNT);
+  }));
+}
+
+function latestReleaseOrder(cards, platform, now = new Date()) {
+  return homeLatestList(cards, platform, now).slice(0, HOME_PREVIEW_COUNT);
 }
 
 function homeSummary(cards, onSaleCards = cards, count = HOME_PREVIEW_COUNT) {
   const onSale = onSaleCards.filter(isValidSale);
   // Trending matches the website's Popular sort across every priced game, so
   // off-sale games can trend too and the /switch?show=all list agrees.
-  const eligibleCards = cards.filter((card) => !isExcludedHomeCard(card));
-  const trending = uniqueByTitle(popularOrder(eligibleCards)).slice(0, count);
-  const fresh = uniqueByTitle(
-    [...onSale]
-      .filter((card) => !isExcludedHomeCard(card))
-      .filter(hasReviewScore)
-      .sort((a, b) => new Date(b.SaleStarted) - new Date(a.SaleStarted) || b.SCORE - a.SCORE)
-  ).slice(0, count);
+  const trending = homeTrendingList(cards).slice(0, count);
+  const fresh = homeNewDiscountsList(onSale).slice(0, count);
   // count stays the on-sale deduplicated title count; totalAll is the raw
   // priced-card count (on sale + off sale) matching the /switch All games total.
   return {
@@ -389,6 +427,9 @@ module.exports = {
   popularOrder,
   newDiscountsOrder,
   firstPage,
+  homeTrendingList,
+  homeNewDiscountsList,
+  homeLatestList,
   homeSummary,
   switchListFiles,
   exportData,
