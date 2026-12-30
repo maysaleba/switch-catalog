@@ -18,6 +18,16 @@ const REGION_CODES_ALL = ["us", "jp", "hk", "eu", "as"];
 const ENABLE_TITLE_FALLBACK = true;
 const STRICT_URLKEY_FILE = path.resolve(__dirname, "strict_urlkeys.txt");
 
+// Exclude unwanted FireRed language variants from merging
+const EXCLUDED_MERGE_SLUGS = new Set([
+  "spanish-pokemon-firered-version-switch",
+  "french-pokemon-firered-version-switch",
+  "pokemon-versione-rosso-fuoco-switch",
+  "pokemon-version-rouge-feu-switch",
+  "pokemon-edicion-rojo-fuego-switch",
+  "pokemon-feuerrote-edition-switch",
+]);
+
 // Explicit cross-region matches for products that don't share automatic match keys.
 // Keys are US NSUIDs; values are NSUIDs from the source region.
 const MANUAL_MATCHES = {
@@ -34,6 +44,22 @@ const MANUAL_MATCHES = {
     // edition's real EU NSUID to the US base row.
     "70010000098624": {
       nsuid: "70010000098625",
+    },
+    // FireRed English US and FireRed English EU/AS records are the same title.
+    // EU stores the canonical English listing under a different US NSUID family,
+    // with no shared product-code/urlKey match.
+    "70010000118613": {
+      nsuid: "70010000118614",
+    },
+  },
+  hk: {
+    "70010000118613": {
+      nsuid: "70010000118616",
+    },
+  },
+  as: {
+    "70010000118613": {
+      nsuid: "70010000118617",
     },
   },
 };
@@ -465,6 +491,22 @@ function appendRegionFields(base, region, matched, { onRaise } = {}) {
 
 // ====== main ======
 function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
+  const filterExcluded = (rows) =>
+    (rows || []).filter((row) => !EXCLUDED_MERGE_SLUGS.has(getUrlKey(row)));
+
+  us = filterExcluded(us);
+  jp = filterExcluded(jp);
+  hk = filterExcluded(hk);
+  eu = filterExcluded(eu);
+  asRows = filterExcluded(asRows);
+
+  for (const row of us) {
+    if (getUrlKey(row) === "english-pokemon-firered-version-switch") {
+      row.urlKey = "pokemon-firered-version-switch";
+      row.title = "Pokémon FireRed Version";
+    }
+  }
+
   const STRICT_URLKEYS = loadStrictUrlKeys(STRICT_URLKEY_FILE);
   const regionData = { jp, hk, eu, as: asRows };
   const US_BASE_COUNT = us.length;

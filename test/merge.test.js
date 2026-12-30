@@ -348,3 +348,64 @@ test("merge run persists output, log, and games archive", (t) => {
     close(gamesDbConn);
   }
 });
+
+test("merge FireRed English listing and drop other language variants", () => {
+  const usEnglish = {
+    title: "(English) Pokémon FireRed Version",
+    urlKey: "english-pokemon-firered-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_us: "70010000118613",
+    active_in_base: true,
+  };
+  const usSpanish = {
+    title: "(Spanish) Pokémon FireRed Version",
+    urlKey: "spanish-pokemon-firered-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_us: "70010000118623",
+    active_in_base: true,
+  };
+  const euEnglish = {
+    title: "Pokémon FireRed Version",
+    urlKey: "pokemon-firered-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000118614",
+    active_in_base: true,
+  };
+  const euItalian = {
+    title: "Pokémon Versione Rosso Fuoco",
+    urlKey: "pokemon-versione-rosso-fuoco-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000118635",
+    active_in_base: true,
+  };
+  const hkEnglish = {
+    title: "Pokémon FireRed Version（英文版）",
+    urlKey: "pok-mon-firered-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_hk: "70010000118616",
+    active_in_base: true,
+  };
+  const asEnglish = {
+    title: "Pokémon FireRed Version",
+    urlKey: "pokemon-firered-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_as: "70010000118617",
+    active_in_base: true,
+  };
+
+  const { games } = merge.mergeCatalogs({
+    us: [usEnglish, usSpanish],
+    jp: [],
+    hk: [hkEnglish],
+    eu: [euEnglish, euItalian],
+    as: [asEnglish],
+  });
+
+  assert.equal(games.length, 1);
+  assert.equal(games[0].urlKey, "pokemon-firered-version-switch");
+  assert.equal(games[0].title, "Pokémon FireRed Version");
+  assert.equal(games[0].nsuid_us, "70010000118613");
+  assert.equal(games[0].nsuid_eu, "70010000118614");
+  assert.equal(games[0].nsuid_hk, "70010000118616");
+  assert.equal(games[0].nsuid_as, "70010000118617");
+});
