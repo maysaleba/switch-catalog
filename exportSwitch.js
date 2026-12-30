@@ -222,6 +222,17 @@ function uniqueByTitle(cards) {
   });
 }
 
+function latestReleaseOrder(cards, platform, now = new Date()) {
+  const nowTime = now.getTime();
+  return uniqueByTitle(cards.filter((card) => {
+    const releaseTime = new Date(card?.ReleaseDate).getTime();
+    return card?.platform === platform && Number.isFinite(releaseTime) && releaseTime <= nowTime;
+  }).sort((a, b) => {
+    const releaseDifference = new Date(b.ReleaseDate) - new Date(a.ReleaseDate);
+    return releaseDifference || popularityValue(b) - popularityValue(a);
+  })).slice(0, HOME_PREVIEW_COUNT);
+}
+
 function homeSummary(cards, onSaleCards = cards, count = HOME_PREVIEW_COUNT) {
   const onSale = onSaleCards.filter(isValidSale);
   // Trending matches the website's Popular sort across every priced game, so
@@ -239,6 +250,8 @@ function homeSummary(cards, onSaleCards = cards, count = HOME_PREVIEW_COUNT) {
     totalAll: cards.length,
     trending,
     new: fresh,
+    latestSwitch: latestReleaseOrder(cards, "Nintendo Switch"),
+    latestSwitch2: latestReleaseOrder(cards, "Nintendo Switch 2"),
   };
 }
 

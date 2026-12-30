@@ -808,3 +808,17 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   // New list keeps scored titles only, newest sale first.
   assert.deepEqual(home.new.map((row) => row.Slug), ["alpha-game-switch"]);
 });
+
+test("Switch home summary includes the latest released games for both platforms", () => {
+  const cards = [
+    { Title: "Older Switch", Slug: "older-switch", platform: "Nintendo Switch", ReleaseDate: "2025-01-01", Popularity: 10 },
+    { Title: "Latest Switch", Slug: "latest-switch", platform: "Nintendo Switch", ReleaseDate: "2026-01-01", Popularity: 20 },
+    { Title: "Latest Switch 2", Slug: "latest-switch-2", platform: "Nintendo Switch 2", ReleaseDate: "2026-02-01", Popularity: 30 },
+    { Title: "Upcoming Switch 2", Slug: "upcoming-switch-2", platform: "Nintendo Switch 2", ReleaseDate: "2999-01-01", Popularity: 100 },
+  ];
+
+  const home = exportSwitch.homeSummary(cards, [], 6);
+
+  assert.deepEqual(home.latestSwitch.map((row) => row.Slug), ["latest-switch", "older-switch"]);
+  assert.deepEqual(home.latestSwitch2.map((row) => row.Slug), ["latest-switch-2"]);
+});
