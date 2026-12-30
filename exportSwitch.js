@@ -18,6 +18,12 @@ const BUCKETS = 512;
 const FIRST_PAGE = 40;
 const HOME_PREVIEW_COUNT = 6;
 const CHUNK_SIZE = 400;
+// The "All games" (on sale + off sale) popular chunks cover only the first few
+// pages so the home Trending "See all" view loads fast; deeper pages use the
+// full catalog-all.json.gz on the website.
+const ALL_CHUNK_COUNT = 5;
+// Chunk files written by switchListFiles (deals + all-games popular chunks).
+const CHUNK_FILE_RE = /^(?:switch2-)?(?:popular(?:-all)?|new-discounts)-\d+\.json\.gz$/;
 
 function bucketForSlug(slug, bucketCount = BUCKETS) {
   let hash = 0x811c9dc5;
@@ -134,9 +140,9 @@ function platformMatches(card, route) {
   return String(card?.platform || "").toLowerCase().includes(route);
 }
 
-function chunks(rows, size = CHUNK_SIZE) {
+function chunks(rows, size = CHUNK_SIZE, maxChunks = Infinity) {
   const parts = [];
-  for (let index = 0; index < rows.length; index += size) {
+  for (let index = 0; index < rows.length && parts.length < maxChunks; index += size) {
     parts.push(rows.slice(index, index + size));
   }
   return parts;
@@ -154,15 +160,19 @@ function popularCover(cards) {
 // Same lists as the website: /switch shows every active deal, /switch-2 only
 // "Nintendo Switch 2" rows. Chunk cards carry their per-country low statuses
 // (LowStatuses) so the default list views never need status.json.gz.
-function switchListFiles(cards, status) {
+// `allCards` (every priced card) feeds the popular-all chunks used by the
+// website's "All games" view for the first few pages.
+function switchListFiles(cards, status, allCards = cards) {
   const deals = cards.filter(isDealCard);
   const switchRows = deals.filter((card) => platformMatches(card, "switch"));
   const switch2Rows = deals.filter((card) => platformMatches(card, "switch 2"));
+  const allSwitchRows = allCards.filter((card) => platformMatches(card, "switch"));
+  const allSwitch2Rows = allCards.filter((card) => platformMatches(card, "switch 2"));
   const withStatus = (rows) =>
     rows.map((card) => ({ ...card, LowStatuses: status[card.Slug] || {} }));
   const files = new Map();
-  const add = (prefix, rows) => {
-    chunks(rows).forEach((part, index) => {
+  const add = (prefix, rows, maxChunks = Infinity) => {
+    chunks(rows, CHUNK_SIZE, maxChunks).forEach((part, index) => {
       files.set(`${prefix}-${index}.json.gz`, withStatus(part));
     });
   };
@@ -170,13 +180,20 @@ function switchListFiles(cards, status) {
   add("new-discounts", newDiscountsOrder(switchRows));
   add("switch2-popular", popularOrder(switch2Rows));
   add("switch2-new-discounts", newDiscountsOrder(switch2Rows));
+  add("popular-all", popularOrder(allSwitchRows), ALL_CHUNK_COUNT);
+  add("switch2-popular-all", popularOrder(allSwitch2Rows), ALL_CHUNK_COUNT);
+  const countChunks = (rows) => Math.min(Math.ceil(rows.length / CHUNK_SIZE), ALL_CHUNK_COUNT);
   return {
     files,
     meta: {
       total: switchRows.length,
       switch2Total: switch2Rows.length,
+      allTotal: allSwitchRows.length,
+      switch2AllTotal: allSwitch2Rows.length,
+      allChunkCount: countChunks(allSwitchRows),
+      switch2AllChunkCount: countChunks(allSwitch2Rows),
       chunkSize: CHUNK_SIZE,
-      cover: popularCover(cards),
+      cover: popularCover(allCards),
     },
   };
 }
@@ -205,17 +222,24 @@ function uniqueByTitle(cards) {
   });
 }
 
-function homeSummary(cards, count = HOME_PREVIEW_COUNT) {
-  const onSale = cards.filter(isValidSale);
-  const trending = uniqueByTitle(
-    [...onSale].sort((a, b) => b.Popularity - a.Popularity)
-  ).slice(0, count);
+function homeSummary(cards, onSaleCards = cards, count = HOME_PREVIEW_COUNT) {
+  const onSale = onSaleCards.filter(isValidSale);
+  // Trending matches the website's Popular sort across every priced game, so
+  // off-sale games can trend too and the /switch?show=all list agrees.
+  const trending = uniqueByTitle(popularOrder(cards)).slice(0, count);
   const fresh = uniqueByTitle(
     [...onSale]
       .filter(hasReviewScore)
       .sort((a, b) => new Date(b.SaleStarted) - new Date(a.SaleStarted) || b.SCORE - a.SCORE)
   ).slice(0, count);
-  return { count: uniqueByTitle(onSale).length, trending, new: fresh };
+  // count stays the on-sale deduplicated title count; totalAll is the raw
+  // priced-card count (on sale + off sale) matching the /switch All games total.
+  return {
+    count: uniqueByTitle(onSale).length,
+    totalAll: cards.length,
+    trending,
+    new: fresh,
+  };
 }
 
 function exportData(source, destination, { bucketCount = BUCKETS, firstCount = FIRST_PAGE } = {}) {
@@ -269,18 +293,17 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
     const preview = firstPage(listCards).slice(0, firstCount);
     const firstBytes = writeGzip(path.join(temp, "first.json.gz"), preview);
     const catalogBytes = writeGzip(path.join(temp, "catalog.json.gz"), listCards);
-    const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(listCards));
+    const homeBytes = writeGzip(path.join(temp, "home.json.gz"), homeSummary(allListCards, listCards));
     writeGzip(path.join(temp, "status.json.gz"), status);
-    const lists = switchListFiles(listCards, status);
+    const lists = switchListFiles(listCards, status, allListCards);
     let chunkBytes = 0;
     for (const [name, rows] of lists.files) {
       chunkBytes += writeGzip(path.join(temp, name), rows);
     }
     const metaBytes = writeGzip(path.join(temp, "meta.json.gz"), lists.meta);
 
-    const chunkName = /^(?:switch2-)?(?:popular|new-discounts)-\d+\.json\.gz$/;
     for (const existing of fs.readdirSync(destination)) {
-      if (chunkName.test(existing)) fs.rmSync(path.join(destination, existing));
+      if (CHUNK_FILE_RE.test(existing)) fs.rmSync(path.join(destination, existing));
     }
     for (const name of fs.readdirSync(temp)) {
       fs.renameSync(path.join(temp, name), path.join(destination, name));
@@ -331,6 +354,8 @@ module.exports = {
   FIRST_PAGE,
   HOME_PREVIEW_COUNT,
   CHUNK_SIZE,
+  ALL_CHUNK_COUNT,
+  CHUNK_FILE_RE,
   bucketForSlug,
   isDealCard,
   isOnSaleCard,

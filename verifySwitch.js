@@ -9,7 +9,7 @@ const zlib = require("zlib");
 const Database = require("better-sqlite3");
 
 const ROOT = path.resolve(__dirname, ".switch-catalog");
-const { BUCKETS, switchListFiles, hasPriceData } = require("./exportSwitch");
+const { BUCKETS, switchListFiles, hasPriceData, CHUNK_FILE_RE } = require("./exportSwitch");
 
 function readGzipJson(file) {
   return JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString("utf8"));
@@ -99,6 +99,9 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
     const lists = [home?.trending, home?.new];
     if (!home || typeof home !== "object" || Array.isArray(home)) failures.push("home.json.gz invalid");
     else if (!Number.isFinite(home.count) || home.count < 0) failures.push("home.json.gz count invalid");
+    else if (home.totalAll != null && (!Number.isFinite(home.totalAll) || home.totalAll <= 0)) {
+      failures.push("home.json.gz totalAll invalid");
+    }
     else if (lists.some((list) => !Array.isArray(list))) failures.push("home.json.gz lists invalid");
     else if (lists.some((list) => list.some((card) => !card?.Slug))) {
       failures.push("home.json.gz card missing Slug");
@@ -133,7 +136,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
   }
 
   if (catalog.length && status) {
-    const expected = switchListFiles(catalog, status);
+    const expected = switchListFiles(catalog, status, allCatalog);
     if (fs.existsSync(metaFile)) {
       const meta = readGzipJson(metaFile);
       if (JSON.stringify(meta) !== JSON.stringify(expected.meta)) {
@@ -141,7 +144,7 @@ function verify({ folder = ROOT, dataDir = path.resolve(__dirname, "output/switc
       }
     }
     const actualNames = fs.readdirSync(dataDir)
-      .filter((name) => /^(?:switch2-)?(?:popular|new-discounts)-\d+\.json\.gz$/.test(name))
+      .filter((name) => CHUNK_FILE_RE.test(name))
       .sort();
     const expectedNames = [...expected.files.keys()].sort();
     if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {

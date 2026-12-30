@@ -230,10 +230,11 @@ Every active entry becomes a game page: the **no-deal state is the default** and
 - `catalog.json.gz` — all current sale cards (on-sale only; list payloads stay deals-only)
 - `catalog-all.json.gz` — every priced card (on sale and off sale) without the bucket-only fields; loaded by the website's "All games" toggle and search so off-sale games are searchable. Cards with no price in any region (delisted/unavailable products, unpriced DLC) stay out of the list and are reachable only through their detail bucket
 - `first.json.gz` — 40-card preview ordered by popularity then score
-- `home.json.gz` — compact home page summary: `{count, trending, new}` (6 cards each) so the home page does not need the full catalog
+- `home.json.gz` — compact home page summary: `{count, totalAll, trending, new}` (6 cards each). `totalAll` is the priced-card total (on sale + off sale) shown as the home Switch game count; `trending` spans every priced game in Popular order so off-sale titles can trend; `new` stays on-sale discounts only
 - `popular-*.json.gz` / `new-discounts-*.json.gz` — 400-card chunks for the `/switch` list in Popular / New Discounts order; each card embeds its `LowStatuses` so the default views skip `status.json.gz`
 - `switch2-popular-*.json.gz` / `switch2-new-discounts-*.json.gz` — the same chunks restricted to Nintendo Switch 2 for `/switch-2`
-- `meta.json.gz` — `{total, switch2Total, chunkSize, cover}` used for pagination and the hero image
+- `popular-all-0..4.json.gz` / `switch2-popular-all-0..4.json.gz` — the first 5 chunks (2,000 cards / 50 pages) of **all priced games** in Popular order, so the website's "All games" view (and the home Trending "See all" link) loads a ~70 KB chunk instead of `catalog-all.json.gz`. Deeper pages fall back to `catalog-all.json.gz`
+- `meta.json.gz` — `{total, switch2Total, allTotal, switch2AllTotal, allChunkCount, switch2AllChunkCount, chunkSize, cover}` used for pagination, the all-games page count, the number of exported popular-all chunks, and the hero image
 - `{0..511}.json.gz` — detail buckets keyed by FNV-1a hash of the slug modulo 512, holding **every** game (on sale and off sale). Each card carries its US gallery `screenshots` (Nintendo asset URLs), EU listing `description`, and `onSale` flag, all kept out of the list, chunk, and home files so those stay small
 - `status.json.gz` — slug → `{country: low status}` (on-sale slugs)
 

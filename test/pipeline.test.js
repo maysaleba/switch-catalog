@@ -774,19 +774,37 @@ test("buildWebsite + export + verify round-trip on synthetic state", (t) => {
   );
   assert.equal(meta.total, 2);
   assert.equal(meta.switch2Total, 0);
+  assert.equal(meta.allTotal, 3);
+  assert.equal(meta.switch2AllTotal, 0);
+  assert.equal(meta.allChunkCount, 1);
+  assert.equal(meta.switch2AllChunkCount, 0);
   assert.equal(meta.chunkSize, exportSwitch.CHUNK_SIZE);
   const popularChunk = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "popular-0.json.gz"))).toString("utf8")
   );
   assert.equal(popularChunk.length, 2);
   assert.equal(popularChunk.find((row) => row.Slug === "alpha-game-switch").LowStatuses.US, "matches_low");
+  // All-games popular chunk holds the on-sale and priced off-sale cards.
+  const allChunk = JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "popular-all-0.json.gz"))).toString("utf8")
+  );
+  assert.equal(allChunk.length, 3);
+  assert.ok(allChunk.find((row) => row.Slug === "delta-game-switch"));
+  assert.equal(allChunk.some((row) => row.Slug === "gamma-game-switch"), false);
+  assert.equal(fs.existsSync(path.join(dataDir, "popular-all-1.json.gz")), false);
   assert.equal(fs.existsSync(path.join(dataDir, "switch2-popular-0.json.gz")), false);
 
   const home = JSON.parse(
     zlib.gunzipSync(fs.readFileSync(path.join(dataDir, "home.json.gz"))).toString("utf8")
   );
   assert.equal(home.count, 2);
-  assert.deepEqual(home.trending.map((row) => row.Slug).sort(), ["alpha-game-switch", "beta-game-switch"]);
+  // All priced cards (on sale + off sale) match the /switch All games total.
+  assert.equal(home.totalAll, 3);
+  // Trending includes off-sale priced games (delta) as well as on-sale deals.
+  assert.deepEqual(
+    home.trending.map((row) => row.Slug).sort(),
+    ["alpha-game-switch", "beta-game-switch", "delta-game-switch"]
+  );
   // New list keeps scored titles only, newest sale first.
   assert.deepEqual(home.new.map((row) => row.Slug), ["alpha-game-switch"]);
 });
