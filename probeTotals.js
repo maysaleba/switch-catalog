@@ -346,10 +346,13 @@ async function probeCatalogRegion(region, options = {}) {
   return probeRegionWith(CATALOG_PROBES, region, options);
 }
 
+// Accepts `eu,us` and `eu us` alike: the workflow exports space-separated lists
+// for other steps and comma-separated ones elsewhere, and a mismatch used to
+// fail the post-refresh baseline step with "No known regions selected".
 function parseOnly(value) {
   if (!value || value === true) return null;
   return String(value)
-    .split(",")
+    .split(/[,\s]+/)
     .map((part) => part.trim().toLowerCase())
     .filter(Boolean);
 }

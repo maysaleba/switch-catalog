@@ -237,8 +237,11 @@ test("catalog totals round-trip through catalog.sqlite separately from sale tota
   assert.deepEqual(catalogDb.getProbeHistory(db), []);
 });
 
-test("parseOnly splits the --only list", () => {
+test("parseOnly splits the --only list on commas and whitespace", () => {
   assert.deepEqual(probe.parseOnly("EU, us ,as"), ["eu", "us", "as"]);
+  // The workflow used to pass its space-separated region list verbatim.
+  assert.deepEqual(probe.parseOnly("eu us as jp"), ["eu", "us", "as", "jp"]);
+  assert.deepEqual(probe.parseOnly("eu,us as"), ["eu", "us", "as"]);
   assert.equal(probe.parseOnly(""), null);
   assert.equal(probe.parseOnly(true), null);
 });

@@ -223,6 +223,10 @@ jobs:
           groups="${groups# }"
           sale_scraped="${sale_scraped# }"
           catalog_scraped="${catalog_scraped# }"
+          # Comma-separated so `--only`, the `,eu,` case test and the refresh log
+          # all read the same list shape as CHANGED.
+          sale_scraped="${sale_scraped// /,}"
+          catalog_scraped="${catalog_scraped// /,}"
           test -n "$scrapers"
           echo "Affected scrapers: $scrapers"
           echo "Affected price groups: $groups"
