@@ -149,11 +149,28 @@ Notes:
 - **HK** has no full listing; HK titles are linked through the cross-region merge.
 - `getPrices.js --only-missing` avoids re-fetching existing regular prices; sale-triggered runs still use `--scope` so newly discounted titles are refreshed. On the workflow, the default cache-first behavior covers this: newly backfilled titles (no cached row) are priced while existing regular prices are reused, and `refresh_prices=true` switches to `--refresh-all`.
 
+### Newest-titles delta (`--new`)
+
+Re-running `--all` for every catalog change rescans everything: EU ~32 pages, US ~642 requests, JP ~915 pages, PH ~92 pages. The probe-driven workflow instead uses `--new`, which reads each region's **newest-first** listing and stops as soon as a page adds nothing new:
+
+```powershell
+node fetchEu.js --new                 # EU Solr sort=dates_released_dts desc, 1000/page
+node fetchUs.js --new                 # US Algolia replica store_game_en_us_release_des, 200/page (1000-hit cap)
+node fetchJp.js --new                 # JP search API c_srule=new-arrival (18/page, needs the bearer)
+node fetchEu.js --new --expect-new 21 # probe delta; see the fallback below
+node fetchEu.js --new --max-pages 3   # cap the pages walked
+```
+
+- A partial run is saved with a `partial` flag on its `runs` row. `latestCompleteRun` ignores partial runs, so the on-sale membership gate (and `currentOnly` views) keep coming from the last full scrape.
+- Rows that were not re-fetched keep their previous `active_in_base` (EU's merge is partial-aware; US/JP merges are already sticky), so nothing is marked gone.
+- `--expect-new N` (the count delta from `probeTotals.js --catalog`) only adds a safety net: when the probe saw growth but `--new` found **nothing** at the top — a back-catalog title listed with an old release date — the fetcher falls back to the full `--all` scan automatically.
+- PH exposes no newest-first sort (`sort` only accepts title asc/desc), so PH still uses `--all --include-all-languages`; HK lists a handful of pages already.
+
 ## Sale-count probes
 
 ```powershell
 node probeTotals.js                 # probe eu/us/as/jp/hk, save baseline to catalog.sqlite
-node probeTotals.js --skip-browser  # skip the JP Playwright probe (eu/us/as only)
+node probeTotals.js --skip-browser  # never launch Chromium (JP falls back to its plain HTML request)
 node probeTotals.js --no-save       # dry run; do not update the baseline
 node probeTotals.js --only eu,us    # limit regions; add --json for machine output
 ```
@@ -165,7 +182,7 @@ node probeTotals.js --only eu,us    # limit regions; add --json for machine outp
 | `eu` | Solr `response.numFound` with `price_has_discount_b:true`, `rows=0` | `fetchEu.js` still queries `price_has_discount_b:*`, which also matches `false`, so its numFound is the full catalog; the probe uses `:true` |
 | `us` | Algolia `nbHits` with the Deals filter, `hitsPerPage=0` | two indices are not queried; one POST |
 | `as` | PH API `result.facet_fields.sale_flg` entry `"1"` with `limit=1` | `result.total` is the full PH catalog |
-| `jp` | `pagingInfo.totalCount` from one Playwright load of the JP listing page | needs Chromium; `--skip-browser` skips it |
+| `jp` | `pagingInfo.totalCount` read from one plain GET of the JP listing page (the page embeds its search state) | ~0.5 s, no browser; Playwright + captured bearer is only a fallback when that request is blocked |
 | `hk` | none | HTML listing exposes no count; reported as skipped |
 
 The script prints `changed=... unchanged=... skipped=...` (or a JSON summary) and exits 0 even when totals change; the caller decides whether to dispatch the full refresh.
@@ -187,7 +204,7 @@ While the normal probe watches sale counts, `--catalog` watches the **full catal
 
 ```powershell
 node probeTotals.js --catalog                  # probe eu/us/as/jp/hk full-catalog counts
-node probeTotals.js --catalog --skip-browser   # skip the JP Playwright probe
+node probeTotals.js --catalog --skip-browser   # never launch Chromium (JP uses its plain HTML request)
 node probeTotals.js --catalog --no-save        # dry run
 node probeTotals.js --catalog --history        # newest-first catalog count changes
 ```
@@ -197,7 +214,7 @@ node probeTotals.js --catalog --history        # newest-first catalog count chan
 | `eu` | Solr `numFound` with `(type:GAME OR type:DLC) AND nsuid_txt:*`, `rows=0` | no discount clause |
 | `us` | Algolia `nbHits` with `(corePlatforms:"Nintendo Switch" OR corePlatforms:"Nintendo Switch 2")`, `hitsPerPage=0` | no Deals filter |
 | `as` | PH API `result.total` with `limit=1` | full PH catalog (includes non-English) |
-| `jp` | `pagingInfo.totalCount` from one Playwright load of the non-sale JP listing | needs Chromium; `--skip-browser` skips it |
+| `jp` | `pagingInfo.totalCount` read from one plain GET of the non-sale JP listing page | same HTML probe as the sale count; Playwright is only a fallback |
 | `hk` | none | skipped |
 
 Catalog baselines are stored in `catalog_totals` and changes in `catalog_history` (both inside `catalog.sqlite`), completely separate from the sale baselines in `probe_totals`/`probe_history`. The JSON output has the same shape (`changed`, `unchanged`, `skipped`, `failed`) plus `"scope": "catalog"`.

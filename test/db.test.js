@@ -55,6 +55,42 @@ test("catalog stores master rows in order and current membership", (t) => {
   assert.equal(catalogDb.getCheckpoint(db, "us"), null);
 });
 
+test("partial runs keep the previous run as the membership baseline", (t) => {
+  const folder = tempFolder();
+  const db = catalogDb.openCatalog(folder);
+  cleanup(t, folder, db);
+  const started = "2026-01-02T00:00:00.000Z";
+  catalogDb.saveRegionSnapshot(
+    db,
+    "us",
+    [
+      { nsuid_us: "1", title: "On Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "2", title: "Second Sale", active_in_base: true, us_on_sale: true },
+    ],
+    { started, currentNsuids: new Set(["1", "2"]) }
+  );
+  assert.deepEqual([...catalogDb.getLatestMembership(db).us].sort(), ["1", "2"]);
+
+  // Newest-pages delta run: only the new title was fetched. It must not become
+  // the membership baseline (that would drop 1 and 2 out of the sale gate).
+  catalogDb.saveRegionSnapshot(
+    db,
+    "us",
+    [
+      { nsuid_us: "1", title: "On Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "2", title: "Second Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "3", title: "Brand New", active_in_base: true, us_on_sale: false },
+    ],
+    { started: "2026-01-03T00:00:00.000Z", currentNsuids: new Set(["3"]), partial: true }
+  );
+  assert.deepEqual([...catalogDb.getLatestMembership(db).us].sort(), ["1", "2"]);
+  // The newest full run still drives currentOnly views.
+  assert.deepEqual(
+    catalogDb.getRegionRecords(db, "us", { currentOnly: true }).map((row) => row.nsuid_us).sort(),
+    ["1", "2"]
+  );
+});
+
 test("games archive prefers active duplicate, tracks identifiers, and fills gaps", (t) => {
   const folder = tempFolder();
   const db = gamesDb.openGames(folder);

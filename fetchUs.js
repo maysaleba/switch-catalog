@@ -137,6 +137,10 @@ const US_HIT_FIELDS = [
   "topLevelFilters",
 ];
 const US_ALGOLIA_INDEX = "store_game_en_us_title_asc";
+// Release-date descending replica: new listings sit on the first page(s), which
+// is what the newest-titles delta mode pages through.
+const US_RELEASE_INDEX = "store_game_en_us_release_des";
+const US_NEW_MAX_PAGES = 5;
 const US_ALGOLIA_HEADERS = {
   "Content-Type": "application/json",
   "x-algolia-agent": "Algolia for JavaScript (4.23.2); Browser",
@@ -258,6 +262,63 @@ async function fetchUSAllGames() {
     `▶️ Completed US all-catalog fetch: ${unique.length} unique (requests=${requests}, leaves=${leaves})`
   );
   return unique;
+}
+
+/**
+ * Delta fetch for newly listed titles: the release-date replica returns the
+ * newest listings first, so the loop stops as soon as a page adds nothing new
+ * (or once `expectNew` NSUIDs were found). Algolia caps paging at 1,000 hits,
+ * hence the page cap of US_NEW_MAX_PAGES at US_PAGE_SIZE. `run()` falls back to
+ * the full enumeration when the probe reported growth but nothing new turned up.
+ */
+async function fetchUSNewGames({
+  knownIds = new Set(),
+  maxPages = US_NEW_MAX_PAGES,
+  expectNew = 0,
+} = {}) {
+  console.log("▶️ Starting US newest-titles fetch (release date desc)...");
+  const endpoint = `https://u3b6gr4ua3-dsn.algolia.net/1/indexes/${US_RELEASE_INDEX}/query`;
+  const collected = new Map();
+  let pages = 0;
+  let foundNew = 0;
+  let nbPages = 1;
+
+  while (pages < Math.max(1, maxPages) && pages < nbPages) {
+    const { data } = await safePost(
+      endpoint,
+      {
+        query: "",
+        filters: US_ALL_FILTERS,
+        hitsPerPage: US_PAGE_SIZE,
+        page: pages,
+        attributesToRetrieve: US_HIT_FIELDS,
+      },
+      US_ALGOLIA_HEADERS
+    );
+    const hits = data.hits || [];
+    nbPages = data.nbPages || 0;
+    pages += 1;
+    let fresh = 0;
+    for (const hit of hits) {
+      const id = String(keyOf(hit) || "");
+      if (!id || collected.has(id)) continue;
+      collected.set(id, hit);
+      if (!knownIds.has(id)) fresh += 1;
+    }
+    foundNew += fresh;
+    console.log(
+      `US newest page ${pages}: ${hits.length} hits, +${fresh} new (found ${foundNew}/${expectNew || "?"})`
+    );
+    if (!hits.length || fresh === 0) break;
+    if (expectNew > 0 && foundNew >= expectNew) break;
+    await sleep(150);
+  }
+
+  const items = Array.from(collected.values())
+    .map(mapUsHit)
+    .filter((row) => !isGenericUrlKey(row.urlKey, row.url));
+  console.log(`✅ US newest-titles fetch: pages=${pages} items=${items.length} new=${foundNew}`);
+  return { items, pages, foundNew };
 }
 
 async function fetchUSGamesOnSale({ all = false } = {}) {
@@ -551,15 +612,41 @@ async function enrichProductCodes(working, now, onProgress) {
   return { candidates: toProcess.length, processed, found, markedEmpty, markedNull };
 }
 
-async function run({ folder = ROOT, started = new Date().toISOString(), all = false, enrich } = {}) {
-  const doEnrich = enrich == null ? !all : enrich;
-  const fetched = await fetchUSGamesOnSale({ all });
+async function run({
+  folder = ROOT,
+  started = new Date().toISOString(),
+  all = false,
+  newest = false,
+  maxPages = US_NEW_MAX_PAGES,
+  expectNew = 0,
+  enrich,
+} = {}) {
+  const doEnrich = enrich == null ? !all && !newest : enrich;
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "us");
+    let fetched;
+    let partial = false;
+    if (newest) {
+      const knownIds = new Set(
+        prior.map((row) => String(row.nsuid_us || row.nsuid || "")).filter(Boolean)
+      );
+      const delta = await fetchUSNewGames({ knownIds, maxPages, expectNew });
+      fetched = delta.items;
+      partial = true;
+      if (expectNew > 0 && delta.foundNew === 0) {
+        console.warn(
+          `⚠️ US newest-titles pass found nothing new (probe delta ${expectNew}); falling back to the full catalog scan`
+        );
+        fetched = await fetchUSAllGames();
+        partial = false;
+      }
+    } else {
+      fetched = await fetchUSGamesOnSale({ all });
+    }
     const { working, currentNsuids } = mergeUsRows(prior, fetched, started);
     console.log(
-      `[store.us MASTER] union=${working.length} active=${currentNsuids.size}`
+      `[store.us MASTER] union=${working.length} active=${currentNsuids.size}${partial ? " (partial)" : ""}`
     );
     let stats = { candidates: 0, processed: 0, found: 0, markedEmpty: 0, markedNull: 0 };
     if (doEnrich) {
@@ -573,12 +660,13 @@ async function run({ folder = ROOT, started = new Date().toISOString(), all = fa
       started,
       generated: started,
       currentNsuids,
+      partial,
     });
     console.log(
       `✅ US master=${result.saved} current=${result.freshSaved} candidates=${stats.candidates} ` +
         `found=${stats.found} noCode=${stats.markedEmpty} errors=${stats.markedNull}`
     );
-    return { ...result, active: currentNsuids.size, ...stats };
+    return { ...result, active: currentNsuids.size, partial, ...stats };
   } finally {
     close(db);
   }
@@ -625,6 +713,9 @@ if (require.main === module) {
     run({
       folder,
       all: Boolean(args.all),
+      newest: Boolean(args.new),
+      maxPages: args["max-pages"] ? Number(args["max-pages"]) : US_NEW_MAX_PAGES,
+      expectNew: args["expect-new"] ? Number(args["expect-new"]) : 0,
       enrich: args.enrich ? true : undefined,
     }).catch((error) => {
       console.error(error);
@@ -636,8 +727,11 @@ if (require.main === module) {
 module.exports = {
   US_ALL_FILTERS,
   US_ALGOLIA_INDEX,
+  US_RELEASE_INDEX,
+  US_NEW_MAX_PAGES,
   fetchUSGamesOnSale,
   fetchUSAllGames,
+  fetchUSNewGames,
   mapUsHit,
   usHitOnSale,
   mergeUsRows,

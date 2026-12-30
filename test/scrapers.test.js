@@ -159,7 +159,44 @@ test("EU merge is non-destructive and tracks fresh membership", () => {
   assert.equal(first.last_checked_at, now);
 });
 
+test("EU merge keeps unfetched rows active on a partial newest-pages run", () => {
+  const prior = [
+    { nsuid_eu: "1", title: "Known", active_in_base: true, last_seen_at: "2025-01-01T00:00:00.000Z" },
+    { nsuid_eu: "2", title: "Inactive", active_in_base: false },
+  ];
+  const fetched = [{ nsuid_eu: "3", title: "New", urlKey: "new-switch" }];
+  const now = "2026-01-01T00:00:00.000Z";
+
+  // A full catalog scan is authoritative: rows it no longer sees go inactive.
+  const full = eu.mergeEuRows(prior, fetched, now);
+  assert.equal(full.master.find((row) => row.nsuid_eu === "1").active_in_base, false);
+
+  // A newest-pages scan only re-sees the top of the listing.
+  const partial = eu.mergeEuRows(prior, fetched, now, { partial: true });
+  assert.equal(partial.master.find((row) => row.nsuid_eu === "1").active_in_base, true);
+  assert.equal(partial.master.find((row) => row.nsuid_eu === "2").active_in_base, false);
+  assert.equal(partial.master.find((row) => row.nsuid_eu === "3").active_in_base, true);
+});
+
+test("EU newest-titles query sorts by release date across the full catalog", () => {
+  const params = eu.euQueryParams({ newest: true });
+  assert.equal(params.sort, eu.EU_SORT_NEWEST);
+  assert.match(params.sort, /dates_released_dts desc$/);
+  assert.equal(params.fq, eu.EU_CATALOG_FQ);
+  assert.ok(!params.fq.includes("price_has_discount_b"));
+  const sale = eu.euQueryParams({});
+  assert.equal(sale.fq, eu.EU_SALE_FQ);
+  assert.equal(sale.sort, "sorting_title asc");
+});
+
 // ---------------- US ----------------
+test("US newest-titles mode reads the release-date replica index", () => {
+  assert.equal(us.US_RELEASE_INDEX, "store_game_en_us_release_des");
+  // The replica is unfiltered by deals, so the delta mode keeps the catalog filter.
+  assert.ok(!us.US_ALL_FILTERS.includes("topLevelFilters"));
+  assert.equal(us.US_NEW_MAX_PAGES * 200, 1000);
+});
+
 test("US product code normalization rejects prose and accepts HAC/BEE codes", () => {
   assert.equal(us.normalizeProductCode("hacpbnba"), null);
   assert.equal(us.normalizeProductCode("HACPB9NBA"), "HACPB9NBA");
@@ -424,6 +461,15 @@ test("PH all-catalog mapping activates non-sale rows while keeping sale flag", (
   );
   assert.equal(item.active_in_base, true);
   assert.equal(item.ph_on_sale, false);
+});
+
+test("JP newest-titles query uses the new-arrival sort without the isSale filter", () => {
+  const newest = new URL(jp.buildApiUrl(1, { all: true, srule: "new-arrival" }));
+  assert.equal(newest.searchParams.get("c_srule"), "new-arrival");
+  assert.equal(newest.searchParams.get("c_prefn1"), null);
+  const sale = new URL(jp.buildApiUrl(1, {}));
+  assert.equal(sale.searchParams.get("c_srule"), "most-popular");
+  assert.equal(sale.searchParams.get("c_prefn1"), "isSale");
 });
 
 test("JP all-catalog mapping leaves on-sale unknown; merge marks new rows not on sale and preserves prior status", () => {

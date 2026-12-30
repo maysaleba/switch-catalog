@@ -31,6 +31,9 @@ const AUTH_CAPTURE_TIMEOUT_MS = 30000;
 const REQUEST_TIMEOUT_MS = 45000;
 const MAX_AUTH_REFRESH_RETRIES = 1;
 const LISTING_SRULE = "most-popular";
+// Newest-first sort used by the delta mode: new listings land on page 1.
+const LISTING_SRULE_NEW = "new-arrival";
+const JP_NEW_MAX_PAGES = 10;
 const LISTING_PAGE_URL =
   "https://store-jp.nintendo.com/list/software?softType=TITLE&isSale=true&srule=most-popular&page=1";
 const LISTING_PAGE_URL_ALL =
@@ -89,7 +92,7 @@ function mapApiProduct(product, { all = false } = {}) {
   };
 }
 
-function buildApiUrl(pageNum, { all = false } = {}) {
+function buildApiUrl(pageNum, { all = false, srule = LISTING_SRULE } = {}) {
   const url = new URL(API_URL_BASE);
   url.searchParams.set("c_cgid", "software");
   if (!all) {
@@ -97,7 +100,7 @@ function buildApiUrl(pageNum, { all = false } = {}) {
     url.searchParams.set("c_prefv1", "true");
   }
   url.searchParams.set("c_softType", "TITLE");
-  url.searchParams.set("c_srule", LISTING_SRULE);
+  url.searchParams.set("c_srule", srule);
   url.searchParams.set("c_page", String(pageNum - 1));
   url.searchParams.set("siteId", "MNS");
   return url.toString();
@@ -304,8 +307,8 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEO
   }
 }
 
-async function fetchListingPage(pageNum, authorization, { all = false } = {}) {
-  const res = await fetchJsonWithTimeout(buildApiUrl(pageNum, { all }), {
+async function fetchListingPage(pageNum, authorization, { all = false, srule } = {}) {
+  const res = await fetchJsonWithTimeout(buildApiUrl(pageNum, { all, srule }), {
     method: "GET",
     headers: {
       accept: "application/json",
@@ -329,11 +332,12 @@ async function fetchListingPage(pageNum, authorization, { all = false } = {}) {
   return { items: mapped, meta: extractPageMeta(data, pageNum) };
 }
 
-async function fetchListingPageWithAutoRefresh(pageNum, browser, authState, { all = false } = {}) {
+async function fetchListingPageWithAutoRefresh(pageNum, browser, authState, options = {}) {
+  const { all = false } = options;
   let attempt = 0;
   while (true) {
     try {
-      return await fetchListingPage(pageNum, authState.authorization, { all });
+      return await fetchListingPage(pageNum, authState.authorization, options);
     } catch (error) {
       const message = String(error?.message || error);
       if (message.includes("AUTH_EXPIRED") && attempt < MAX_AUTH_REFRESH_RETRIES) {
@@ -410,6 +414,66 @@ async function fetchJpSaleItems({ concurrency = 2, all = false } = {}) {
     await browser.close().catch(() => {});
   }
   return { items: scraped, lastPage: discoveredLastPageNum };
+}
+
+/**
+ * Delta fetch for newly listed titles: the `new-arrival` sort puts new listings
+ * on page 1, so the loop stops as soon as a page adds nothing new (or once
+ * `expectNew` NSUIDs were found). The full catalog is ~915 pages of 18, so a
+ * typical catalog change drops to a couple of pages. `run()` falls back to the
+ * full listing when the probe reported growth but this pass found nothing new.
+ */
+async function fetchJpNewItems({
+  knownNsuids = new Set(),
+  maxPages = JP_NEW_MAX_PAGES,
+  expectNew = 0,
+} = {}) {
+  console.log("▶️ Starting JP newest-titles fetch (new-arrival)...");
+  const browser = await createBrowser();
+  const authState = { authorization: null };
+  const items = [];
+  const seen = new Set();
+  let pageNum = 1;
+  let pages = 0;
+  let foundNew = 0;
+  let lastPage = null;
+  try {
+    // Same listing page as the all-catalog fetch: it carries the bearer and the
+    // new-arrival sort is applied through `c_srule` on the search API.
+    authState.authorization = await getFreshAuthorization(browser, { all: true });
+    while (pages < Math.max(1, maxPages)) {
+      const { items: pageItems, meta } = await fetchListingPageWithAutoRefresh(
+        pageNum,
+        browser,
+        authState,
+        { all: true, srule: LISTING_SRULE_NEW }
+      );
+      pages += 1;
+      const total = meta?.lastPageNum ?? null;
+      if (total != null) lastPage = total;
+      const fresh = [];
+      for (const item of pageItems) {
+        const key = item.nsuid_jp || `${item.title}|${item.url}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(item);
+        if (!knownNsuids.has(String(item.nsuid_jp || ""))) fresh.push(item);
+      }
+      foundNew += fresh.length;
+      console.log(
+        `JP newest page ${pages}: ${pageItems.length} items, +${fresh.length} new (found ${foundNew}/${expectNew || "?"})`
+      );
+      if (!pageItems.length || fresh.length === 0) break;
+      if (expectNew > 0 && foundNew >= expectNew) break;
+      pageNum += 1;
+      if (lastPage != null && pageNum > lastPage) break;
+      if (DELAY_MS_BETWEEN_BATCHES > 0) await sleep(DELAY_MS_BETWEEN_BATCHES);
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
+  console.log(`✅ JP newest-titles fetch: pages=${pages} items=${items.length} new=${foundNew}`);
+  return { items, pages, foundNew };
 }
 
 // ======================= Merge + enrichment =======================
@@ -648,15 +712,38 @@ async function run({
   force = false,
   concurrency = CONCURRENCY_DEFAULT,
   all = false,
+  newest = false,
+  maxPages = JP_NEW_MAX_PAGES,
+  expectNew = 0,
   enrich,
 } = {}) {
-  const doEnrich = enrich == null ? !all : enrich;
-  const { items } = await fetchJpSaleItems({ all });
+  const doEnrich = enrich == null ? !all && !newest : enrich;
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "jp");
+    let items;
+    let partial = false;
+    if (newest) {
+      const knownNsuids = new Set(
+        prior
+          .map((row) => String(row.nsuid_jp || row.nsuid || ""))
+          .filter(Boolean)
+      );
+      const delta = await fetchJpNewItems({ knownNsuids, maxPages, expectNew });
+      items = delta.items;
+      partial = true;
+      if (expectNew > 0 && delta.foundNew === 0) {
+        console.warn(
+          `⚠️ JP newest-titles pass found nothing new (probe delta ${expectNew}); falling back to the full catalog scan`
+        );
+        items = (await fetchJpSaleItems({ all: true })).items;
+        partial = false;
+      }
+    } else {
+      items = (await fetchJpSaleItems({ all })).items;
+    }
     const { working, currentNsuids } = mergeJpRows(prior, items, started);
-    console.log(`JP union=${working.length} active=${currentNsuids.size}`);
+    console.log(`JP union=${working.length} active=${currentNsuids.size}${partial ? " (partial)" : ""}`);
     let stats = { candidates: 0, processed: 0, updated: 0, skipped: 0, failed: 0 };
     // Always fill metadata for rows missing a product code (including non-sale
     // rows from an all-catalog backfill): their language flag gates JP pricing.
@@ -678,13 +765,14 @@ async function run({
       started,
       generated: started,
       currentNsuids,
+      partial,
     });
     console.log(
       `✅ JP master=${result.saved} current=${result.freshSaved} candidates=${stats.candidates} ` +
         `updated=${stats.updated} skipped=${stats.skipped} failed=${stats.failed} ` +
         `meta=${metaStats.candidates}/${metaStats.updated}/${metaStats.failed}`
     );
-    return { ...result, active: currentNsuids.size, ...stats, meta: metaStats };
+    return { ...result, active: currentNsuids.size, partial, ...stats, meta: metaStats };
   } finally {
     close(db);
   }
@@ -721,6 +809,9 @@ if (require.main === module) {
         force: Boolean(args.force),
         concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT,
         all: Boolean(args.all),
+        newest: Boolean(args.new),
+        maxPages: args["max-pages"] ? Number(args["max-pages"]) : JP_NEW_MAX_PAGES,
+        expectNew: args["expect-new"] ? Number(args["expect-new"]) : 0,
         enrich: args.enrich ? true : undefined,
       };
   task(options).catch((error) => {
@@ -740,6 +831,7 @@ module.exports = {
   jpMetadataCandidates,
   enrichJpMetadata,
   fetchJpSaleItems,
+  fetchJpNewItems,
   enrichJpProducts,
   run,
 };

@@ -16,8 +16,9 @@
  *   us  Algolia `nbHits` with the Deals filter (hitsPerPage=0).
  *   as  PH search API `result.facet_fields.sale_flg["1"]` (the `result.total`
  *       is the full catalog, not the sale count).
- *   jp  shopify-style search API `pagingInfo.totalCount` read from the single
- *       listing page load (requires Playwright + a captured bearer).
+ *   jp  the listing page embeds its search state (`pagingInfo.totalCount`), so
+ *       the count comes from one plain HTML request. Playwright (captured
+ *       bearer) is only a fallback for when that request is blocked.
  *   hk  unavailable — the HTML listing exposes no count; skipped.
  *
  * Run: node probeTotals.js [--only eu,us,as,jp,hk] [--skip-browser] [--no-save] [--json]
@@ -70,9 +71,12 @@ const JP_SEARCH_PATH =
   "/mobify/proxy/api/custom/search/v1/organizations/f_ecom_bfgj_prd/search";
 const JP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
+const JP_HEADERS = {
+  "User-Agent": JP_UA,
+  "Accept-Language": "ja,en;q=0.9",
+};
 
 const HK_REASON = "no count exposed by the HK HTML listing";
-const BROWSER_REASON = "browser probe skipped (--skip-browser)";
 
 // ---------------- Pure parsers ----------------
 function toFiniteNumber(value) {
@@ -200,7 +204,38 @@ async function probeAsCatalog() {
   return parsePhCatalogTotal(data);
 }
 
-async function probeJpListing(url, { timeoutMs = 45000 } = {}) {
+// The JP listing page server-renders its search state, so `pagingInfo.totalCount`
+// can be read from the HTML directly: one small GET, no browser, no bearer.
+function parseJpListingTotal(html) {
+  const text = String(html || "");
+  const start = text.indexOf('"pagingInfo"');
+  if (start === -1) return null;
+  const match = /"totalCount"\s*:\s*(\d+)/.exec(text.slice(start, start + 600));
+  return match ? toFiniteNumber(match[1]) : null;
+}
+
+async function fetchJpListingTotal(url, { timeoutMs = 30000, retries = 2 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const { data } = await axios.get(url, {
+        headers: JP_HEADERS,
+        timeout: timeoutMs,
+        responseType: "text",
+      });
+      const total = parseJpListingTotal(data);
+      if (total != null) return total;
+      lastError = new Error("JP listing page has no pagingInfo.totalCount");
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+  }
+  throw lastError;
+}
+
+// Fallback only: capture the store bearer and wait for the search API response.
+async function probeJpListingWithBrowser(url, { timeoutMs = 90000 } = {}) {
   const { chromium } = require("playwright");
   const browser = await chromium.launch({ headless: true });
   try {
@@ -250,12 +285,24 @@ async function probeJpListing(url, { timeoutMs = 45000 } = {}) {
   }
 }
 
-function probeJp({ timeoutMs } = {}) {
-  return probeJpListing(JP_LISTING_PAGE, { timeoutMs });
+async function probeJpListing(url, { skipBrowser = false, timeoutMs } = {}) {
+  try {
+    return await fetchJpListingTotal(url);
+  } catch (error) {
+    if (skipBrowser) throw error;
+    console.warn(
+      `JP listing HTML probe failed (${error?.message || error}); falling back to the browser`
+    );
+    return probeJpListingWithBrowser(url, { timeoutMs });
+  }
 }
 
-function probeJpCatalog({ timeoutMs } = {}) {
-  return probeJpListing(JP_LISTING_PAGE_ALL, { timeoutMs });
+function probeJp({ skipBrowser, timeoutMs } = {}) {
+  return probeJpListing(JP_LISTING_PAGE, { skipBrowser, timeoutMs });
+}
+
+function probeJpCatalog({ skipBrowser, timeoutMs } = {}) {
+  return probeJpListing(JP_LISTING_PAGE_ALL, { skipBrowser, timeoutMs });
 }
 
 const PROBES = {
@@ -278,13 +325,12 @@ function pickProbes(catalog) {
 
 async function probeRegionWith(probes, region, { skipBrowser = false } = {}) {
   if (region === "hk") return { region, count: null, reason: HK_REASON };
-  if (region === "jp" && skipBrowser) {
-    return { region, count: null, reason: BROWSER_REASON };
-  }
   const probe = probes[region];
   if (!probe) return { region, count: null, reason: "unknown region" };
   try {
-    const count = await probe.run();
+    // Only JP reads anything from a browser, and only as a fallback, so
+    // --skip-browser just forbids that fallback instead of skipping the probe.
+    const count = await probe.run({ skipBrowser });
     if (count == null) return { region, count: null, reason: "missing count field" };
     return { region, count, source: probe.source };
   } catch (error) {
@@ -491,6 +537,7 @@ module.exports = {
   parseEuTotal,
   parseUsTotal,
   parseJpTotal,
+  parseJpListingTotal,
   parsePhSaleTotal,
   parsePhCatalogTotal,
   diffTotals,

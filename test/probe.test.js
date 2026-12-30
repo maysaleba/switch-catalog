@@ -243,13 +243,26 @@ test("parseOnly splits the --only list", () => {
   assert.equal(probe.parseOnly(true), null);
 });
 
-test("probeRegion reports HK as unavailable and JP as skipped without a browser", async () => {
+test("JP probe reads pagingInfo.totalCount straight out of the listing HTML", () => {
+  // Shape of the state the store embeds in /list/software (note the empty
+  // `pageURL` object before totalCount, which breaks a naive {...} match).
+  const html =
+    '<script>{"state":{"data":{"apiProductSearch":{},"pagingInfo":{"pageSize":18,' +
+    '"pageURL":{},"currentPage":0,"totalCount":16442,"maxPage":913,"rangeBegin":0,' +
+    '"rangeEnd":4,"isEmpty":false},"productSearch":{"pageNumber":0,"count":16442}}}}</script>';
+  assert.equal(probe.parseJpListingTotal(html), 16442);
+  assert.equal(probe.parseJpListingTotal("<html><body>no state</body></html>"), null);
+  assert.equal(probe.parseJpListingTotal(""), null);
+  assert.equal(
+    probe.parseJpListingTotal('{"pagingInfo":{"pageSize":18,"currentPage":0,"totalCount":0}}'),
+    0
+  );
+});
+
+test("probeRegion reports HK as unavailable and unknown regions as skipped", async () => {
   const hk = await probe.probeRegion("hk");
   assert.equal(hk.count, null);
   assert.match(hk.reason, /HK/);
-  const jp = await probe.probeRegion("jp", { skipBrowser: true });
-  assert.equal(jp.count, null);
-  assert.match(jp.reason, /skip-browser/);
   const unknown = await probe.probeRegion("xx");
   assert.equal(unknown.count, null);
 });

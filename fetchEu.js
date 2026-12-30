@@ -10,6 +10,16 @@ const { ROOT, close } = require("./db");
 const catalogDb = require("./catalogDb");
 const { sleep, pick, parseArgs } = require("./scrapeUtils");
 
+// Full-catalog filter (games + DLC in any price state) and the newest-first
+// sort used by the delta mode: new titles land at the top of this listing, so a
+// catalog change only needs the first page(s).
+const EU_CATALOG_FQ = "(type:GAME OR type:DLC) AND nsuid_txt:*";
+const EU_SALE_FQ = "(type:GAME OR type:DLC) AND price_has_discount_b:* AND nsuid_txt:*";
+const EU_SORT_TITLE = "sorting_title asc";
+const EU_SORT_NEWEST = "dates_released_dts desc";
+const EU_PAGE_SIZE = 1000;
+const EU_NEW_MAX_PAGES = 5;
+
 async function safeGet(url, { params = {}, headers = {} } = {}, retries = 3) {
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
@@ -102,19 +112,21 @@ function mapDoc(doc) {
   };
 }
 
+function euQueryParams({ all = false, newest = false } = {}) {
+  return {
+    fq: all || newest ? EU_CATALOG_FQ : EU_SALE_FQ,
+    q: "*",
+    sort: newest ? EU_SORT_NEWEST : EU_SORT_TITLE,
+    wt: "json",
+  };
+}
+
 async function fetchEUGamesOnSale({ locale = "en", limit = 50000, all = false } = {}) {
   console.log(`▶️ Starting EU games fetch...${all ? " (all-catalog)" : ""}`);
   const base = `http://search.nintendo-europe.com/${locale}/select`;
-  const pageSize = 1000;
+  const pageSize = EU_PAGE_SIZE;
   const rateDelayMs = 600;
-  const baseParams = {
-    fq: all
-      ? "(type:GAME OR type:DLC) AND nsuid_txt:*"
-      : "(type:GAME OR type:DLC) AND price_has_discount_b:* AND nsuid_txt:*",
-    q: "*",
-    sort: "sorting_title asc",
-    wt: "json",
-  };
+  const baseParams = euQueryParams({ all });
 
   const collected = new Map();
   let start = 0;
@@ -138,8 +150,65 @@ async function fetchEUGamesOnSale({ locale = "en", limit = 50000, all = false } 
   return unique;
 }
 
-/** Non-destructive union of today's fetch with the prior master. */
-function mergeEuRows(priorRows, fetchedRows, now) {
+/**
+ * Delta fetch for newly listed titles: the catalog sorted by release date
+ * descending puts the new listings first, so the loop stops as soon as a page
+ * adds nothing new (or once `expectNew` NSUIDs were found). A typical catalog
+ * change costs 1-2 requests instead of the ~32 a full scan needs. `run()` falls
+ * back to the full scan when the probe reported growth but this pass found
+ * nothing new at all (a back-catalog title with an old release date).
+ */
+async function fetchEUNewGames({
+  locale = "en",
+  knownIds = new Set(),
+  maxPages = EU_NEW_MAX_PAGES,
+  expectNew = 0,
+  limit = 50000,
+} = {}) {
+  console.log("▶️ Starting EU newest-titles fetch (release date desc)...");
+  const base = `http://search.nintendo-europe.com/${locale}/select`;
+  const rateDelayMs = 600;
+  const baseParams = euQueryParams({ newest: true });
+  const collected = new Map();
+  let start = 0;
+  let pages = 0;
+  let foundNew = 0;
+
+  while (pages < Math.max(1, maxPages)) {
+    const params = { ...baseParams, rows: EU_PAGE_SIZE, start, _t: Date.now() };
+    const { data } = await safeGet(base, { params });
+    const docs = data?.response?.docs || [];
+    const numFound = data?.response?.numFound ?? 0;
+    pages += 1;
+    let fresh = 0;
+    for (const doc of docs) {
+      const key = euKey(doc);
+      if (!key || collected.has(key)) continue;
+      collected.set(key, doc);
+      if (!knownIds.has(key)) fresh += 1;
+    }
+    foundNew += fresh;
+    console.log(
+      `EU newest page ${pages}: ${docs.length} docs, +${fresh} new (found ${foundNew}/${expectNew || "?"})`
+    );
+    start += EU_PAGE_SIZE;
+    if (!docs.length || fresh === 0) break;
+    if (expectNew > 0 && foundNew >= expectNew) break;
+    if (start >= numFound) break;
+    await sleep(rateDelayMs);
+  }
+
+  const items = Array.from(collected.values()).slice(0, limit).map(mapDoc);
+  console.log(`✅ EU newest-titles fetch: pages=${pages} items=${items.length} new=${foundNew}`);
+  return { items, pages, foundNew };
+}
+
+/**
+ * Non-destructive union of today's fetch with the prior master. A partial
+ * (newest-pages) fetch only re-sees the newest listings, so rows it did not
+ * fetch keep their previous `active_in_base` instead of being marked gone.
+ */
+function mergeEuRows(priorRows, fetchedRows, now, { partial = false } = {}) {
   const fetchedById = new Map();
   for (const row of fetchedRows) {
     if (row.nsuid_eu) fetchedById.set(row.nsuid_eu, row);
@@ -177,7 +246,7 @@ function mergeEuRows(priorRows, fetchedRows, now) {
     merged.productCode_eu = pick(base.productCode_eu, merged.productCode_eu);
     if (base.eu_on_sale != null) merged.eu_on_sale = base.eu_on_sale;
 
-    merged.active_in_base = fetchedById.has(id);
+    merged.active_in_base = fetchedById.has(id) || (partial && prior.active_in_base === true);
     merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
     if (merged.active_in_base) {
       merged.last_seen_at = now;
@@ -190,21 +259,45 @@ function mergeEuRows(priorRows, fetchedRows, now) {
   return { master, currentNsuids: new Set(fetchedById.keys()) };
 }
 
-async function run({ folder = ROOT, started = new Date().toISOString(), all = false } = {}) {
-  const fetched = await fetchEUGamesOnSale({ all });
+async function run({
+  folder = ROOT,
+  started = new Date().toISOString(),
+  all = false,
+  newest = false,
+  maxPages = EU_NEW_MAX_PAGES,
+  expectNew = 0,
+} = {}) {
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "eu");
-    const { master, currentNsuids } = mergeEuRows(prior, fetched, started);
+    let fetched;
+    let partial = false;
+    if (newest) {
+      const knownIds = new Set(prior.map((row) => row.nsuid_eu).filter(Boolean));
+      const delta = await fetchEUNewGames({ knownIds, maxPages, expectNew });
+      fetched = delta.items;
+      partial = true;
+      if (expectNew > 0 && delta.foundNew === 0) {
+        console.warn(
+          `⚠️ EU newest-titles pass found nothing new (probe delta ${expectNew}); falling back to the full catalog scan`
+        );
+        fetched = await fetchEUGamesOnSale({ all: true });
+        partial = false;
+      }
+    } else {
+      fetched = await fetchEUGamesOnSale({ all });
+    }
+    const { master, currentNsuids } = mergeEuRows(prior, fetched, started, { partial });
     const result = catalogDb.saveRegionSnapshot(db, "eu", master, {
       started,
       generated: started,
       currentNsuids,
+      partial,
     });
     console.log(
-      `✅ EU master=${result.saved} current=${result.freshSaved} active=${currentNsuids.size}`
+      `✅ EU master=${result.saved} current=${result.freshSaved} active=${currentNsuids.size}${partial ? " (partial)" : ""}`
     );
-    return { ...result, active: currentNsuids.size };
+    return { ...result, active: currentNsuids.size, partial };
   } finally {
     close(db);
   }
@@ -215,10 +308,26 @@ if (require.main === module) {
   run({
     folder: args.folder ? require("path").resolve(args.folder) : ROOT,
     all: Boolean(args.all),
+    newest: Boolean(args.new),
+    maxPages: args["max-pages"] ? Number(args["max-pages"]) : EU_NEW_MAX_PAGES,
+    expectNew: args["expect-new"] ? Number(args["expect-new"]) : 0,
   }).catch((error) => {
     console.error(error);
     process.exit(1);
   });
 }
 
-module.exports = { fetchEUGamesOnSale, mergeEuRows, euKey, euDescription, mapDoc, run };
+module.exports = {
+  EU_CATALOG_FQ,
+  EU_SALE_FQ,
+  EU_SORT_NEWEST,
+  EU_NEW_MAX_PAGES,
+  euQueryParams,
+  fetchEUGamesOnSale,
+  fetchEUNewGames,
+  mergeEuRows,
+  euKey,
+  euDescription,
+  mapDoc,
+  run,
+};

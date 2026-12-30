@@ -1,6 +1,6 @@
 "use strict";
 
-const { open } = require("./db");
+const { open, ensureColumn } = require("./db");
 const { CATALOG } = require("./schema");
 
 const REGIONS = ["us", "eu", "jp", "hk", "as", "kr"];
@@ -28,7 +28,10 @@ const STRIPPED_FIELDS = [
 ];
 
 function openCatalog(folder) {
-  return open("catalog", CATALOG, folder);
+  const db = open("catalog", CATALOG, folder);
+  // Partial runs (newest-pages delta scrapes) postdate the `partial` column.
+  ensureColumn(db, "runs", "partial", "INTEGER NOT NULL DEFAULT 0");
+  return db;
 }
 
 function nsuidOf(region, row) {
@@ -100,14 +103,26 @@ function resolveOnSale(row, activeInBase) {
 /**
  * Store a region's merged master listing and mark the rows present in the
  * latest fetch via `currentNsuids`. Mirrors the legacy MASTER/SNAPSHOT pair.
+ *
+ * `partial` marks a delta run (only the newest pages were scraped). Such a run
+ * must not become the membership baseline: its `currentNsuids` cover a handful
+ * of titles, so treating it as `latestCompleteRun` would drop every other
+ * region row out of the on-sale membership gate.
  */
-function saveRegionSnapshot(db, region, rows, { started, generated = started, currentNsuids = null } = {}) {
+function saveRegionSnapshot(
+  db,
+  region,
+  rows,
+  { started, generated = started, currentNsuids = null, partial = false } = {}
+) {
   if (!REGIONS.includes(region)) throw new Error(`Unknown region: ${region}`);
   if (!started) throw new Error("started timestamp is required");
   const run = db.transaction(() => {
     const runInfo = db
-      .prepare("INSERT INTO runs(region, started, generated, complete, item_count) VALUES (?,?,?,0,NULL)")
-      .run(region, started, generated);
+      .prepare(
+        "INSERT INTO runs(region, started, generated, complete, item_count, partial) VALUES (?,?,?,0,NULL,?)"
+      )
+      .run(region, started, generated, partial ? 1 : 0);
     const runId = Number(runInfo.lastInsertRowid);
     const selectOld = db.prepare(
       "SELECT first_seen, last_seen, last_checked, last_run_id FROM listings WHERE region=? AND nsuid=?"
@@ -189,7 +204,9 @@ function hydrateRecord(row) {
 
 function latestCompleteRun(db, region) {
   return db
-    .prepare("SELECT id, started, generated, complete, item_count FROM runs WHERE region=? AND complete=1 ORDER BY id DESC LIMIT 1")
+    .prepare(
+      "SELECT id, started, generated, complete, item_count FROM runs WHERE region=? AND complete=1 AND partial=0 ORDER BY id DESC LIMIT 1"
+    )
     .get(region);
 }
 

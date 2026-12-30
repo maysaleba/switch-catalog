@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS runs(
   started TEXT NOT NULL,
   generated TEXT,
   complete INTEGER NOT NULL DEFAULT 0,
-  item_count INTEGER
+  item_count INTEGER,
+  partial INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_region ON runs(region, started);
 

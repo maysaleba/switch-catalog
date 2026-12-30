@@ -67,7 +67,7 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=dev
 
-      # JP and HK fetches use a browser; the JP probe needs it too.
+      # JP and HK fetches use a browser; the JP probe only needs one as a fallback.
       - name: Install Playwright Chromium
         if: ${{ inputs.probe_first || env.GROUP == 'asia' || env.GROUP == 'all' }}
         run: npx playwright install chromium --with-deps
@@ -182,14 +182,34 @@ jobs:
               case " $region_list " in *" $region "*) ;; *) region_list="$region_list $region" ;; esac
             done
           done
+          # Signed count delta from the catalog probe (empty when unavailable).
+          catalog_delta_for() {
+            jq -r --arg region "$1" \
+              '[.changed[] | select(.region == $region) | .delta] | map(select(. != null)) | .[0] // empty' \
+              "$RUNNER_TEMP/probe-catalog.json" 2>/dev/null || true
+          }
           for region in $region_list; do
             scraper=$(scraper_for "$region")
             group=$(group_for "$region")
             [ -n "$scraper" ] || continue
             if is_catalog_changed "$region"; then
               case "$scraper" in
+                # PH exposes no newest-first sort, so new titles still need the
+                # full catalog walk; EU/US/JP read only their newest pages.
                 fetchPh.js) entry="$scraper --all --include-all-languages" ;;
-                *) entry="$scraper --all" ;;
+                *)
+                  delta=$(catalog_delta_for "$region")
+                  case "$delta" in
+                    ''|*[!0-9]*) entry="$scraper --new" ;;
+                    *)
+                      if [ "$delta" -gt 0 ]; then
+                        entry="$scraper --new --expect-new $delta"
+                      else
+                        entry="$scraper --new"
+                      fi
+                      ;;
+                  esac
+                  ;;
               esac
               case " $catalog_scraped " in *" $region "*) ;; *) catalog_scraped="$catalog_scraped $region" ;; esac
             else
@@ -378,7 +398,7 @@ jobs:
           if [ -n "${CATALOG_SCRAPED:-}" ]; then
             change_label="${change_label:+$change_label,}catalog:${CATALOG_SCRAPED}"
           fi
-          scraper_names=$(printf '%s' "${RUN_SCRIPTS:-}" | tr ';' ',' | sed 's/ --include-all-languages//g; s/ --all//g')
+          scraper_names=$(printf '%s' "${RUN_SCRIPTS:-}" | tr ';' ',' | sed 's/ --include-all-languages//g; s/ --all//g; s/ --new//g; s/ --expect-new [0-9][0-9]*//g')
           node refreshLog.js add \
             --trigger "$TRIGGER" \
             --group "$REGION_GROUP" \
