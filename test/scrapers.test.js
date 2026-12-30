@@ -306,6 +306,18 @@ test("JP merge keeps prior metadata and records fresh membership", () => {
   assert.equal(working[0].last_seen_at, now);
 });
 
+test("JP metadata candidates cover active rows missing a product code regardless of sale state", () => {
+  const rows = [
+    { nsuid_jp: "D1", active_in_base: true, productCode_jp: "HACPAAAAA", jp_on_sale: false },
+    { nsuid_jp: "D2", active_in_base: true, jp_on_sale: false },
+    { nsuid_jp: "D3", active_in_base: true, productCode_jp: "", jp_on_sale: true },
+    { nsuid_jp: "D4", active_in_base: false },
+    { nsuid_jp: "70010000000005", active_in_base: true },
+  ];
+  const ids = jp.jpMetadataCandidates(rows).map((r) => r.nsuid_jp || r.nsuid);
+  assert.deepEqual(ids.sort(), ["D2", "D3"]);
+});
+
 test("JP merge keeps prior active_in_base sticky like the legacy append-only base", () => {
   const prior = [
     { nsuid_jp: "D1", title: "Still Active", active_in_base: true },

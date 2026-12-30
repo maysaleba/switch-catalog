@@ -481,6 +481,95 @@ function jpEnrichCandidates(working, force = false) {
   });
 }
 
+// Active JP rows that have never been enriched (no product code yet) — e.g.
+// rows added by an all-catalog backfill. Their language flag gates JP pricing,
+// so they need metadata even when not on sale.
+function jpMetadataCandidates(working) {
+  return working.filter((row) => {
+    if (!row.active_in_base) return false;
+    const nsuid = String(row.nsuid_jp || row.nsuid || "");
+    if (!/^D/i.test(nsuid)) return false;
+    return !(typeof row.productCode_jp === "string" && row.productCode_jp.trim() !== "");
+  });
+}
+
+async function fetchJpItemHtml(nsuid, retries = RETRIES) {
+  const url = buildItemUrl(nsuid);
+  let lastError = null;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const res = await fetchJsonWithTimeout(url, {
+        method: "GET",
+        headers: {
+          accept: "text/html,application/xhtml+xml",
+          "accept-language": "ja,en;q=0.9",
+          "user-agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries - 1) {
+        await sleep(600 * (attempt + 1) + Math.floor(Math.random() * 400));
+      }
+    }
+  }
+  throw lastError || new Error(`Failed to fetch ${url}`);
+}
+
+// Fill product code + English-language flag for rows that still lack them.
+// The item page embeds its product JSON server-side, so plain HTTP is enough
+// and much faster than a browser pass.
+async function enrichJpMetadata(working, { concurrency = CONCURRENCY_DEFAULT, onProgress } = {}) {
+  const toProcess = jpMetadataCandidates(working);
+  const idxById = new Map();
+  for (let i = 0; i < working.length; i++) {
+    const id = String(working[i].nsuid_jp || working[i].nsuid || "");
+    if (id) idxById.set(id, i);
+  }
+
+  let processed = 0;
+  let updated = 0;
+  let failed = 0;
+
+  if (toProcess.length) {
+    console.log(`▶️ JP metadata backfill: ${toProcess.length} row(s) without a product code`);
+  }
+
+  await pool(toProcess, Math.max(1, concurrency), async (row) => {
+    const nsuid = String(row.nsuid_jp || row.nsuid || "");
+    try {
+      await sleep(REQUEST_DELAY_MS + Math.floor(Math.random() * 400));
+      const html = await fetchJpItemHtml(nsuid);
+      const { productCode, english, platform } = extractJPFromHtml(html);
+      const index = idxById.get(nsuid);
+      if (index != null && productCode) {
+        working[index].productCode_jp = productCode;
+        if (english && !working[index].supportLanguage) {
+          working[index].supportLanguage = "en";
+        }
+        if (!isNonEmpty(working[index].platform) && platform) {
+          working[index].platform = platform;
+        }
+        working[index].last_checked_at = new Date().toISOString();
+        updated++;
+      } else {
+        failed++;
+      }
+    } catch (error) {
+      failed++;
+      console.warn(`❌ JP metadata ${nsuid} → ${error.message}`);
+    } finally {
+      processed++;
+      if (onProgress && (processed % 50 === 0 || processed === toProcess.length)) onProgress();
+    }
+  });
+
+  return { candidates: toProcess.length, processed, updated, failed };
+}
+
 async function enrichJpProducts(working, { folder, force = false, concurrency = CONCURRENCY_DEFAULT, onProgress } = {}) {
   const toProcess = jpEnrichCandidates(working, force);
   const idxById = new Map();
@@ -569,6 +658,12 @@ async function run({
     const { working, currentNsuids } = mergeJpRows(prior, items, started);
     console.log(`JP union=${working.length} active=${currentNsuids.size}`);
     let stats = { candidates: 0, processed: 0, updated: 0, skipped: 0, failed: 0 };
+    // Always fill metadata for rows missing a product code (including non-sale
+    // rows from an all-catalog backfill): their language flag gates JP pricing.
+    const metaStats = await enrichJpMetadata(working, {
+      concurrency,
+      onProgress: () => catalogDb.updateListingRecords(db, "jp", working),
+    });
     if (doEnrich) {
       stats = await enrichJpProducts(working, {
         folder,
@@ -586,9 +681,30 @@ async function run({
     });
     console.log(
       `✅ JP master=${result.saved} current=${result.freshSaved} candidates=${stats.candidates} ` +
-        `updated=${stats.updated} skipped=${stats.skipped} failed=${stats.failed}`
+        `updated=${stats.updated} skipped=${stats.skipped} failed=${stats.failed} ` +
+        `meta=${metaStats.candidates}/${metaStats.updated}/${metaStats.failed}`
     );
-    return { ...result, active: currentNsuids.size, ...stats };
+    return { ...result, active: currentNsuids.size, ...stats, meta: metaStats };
+  } finally {
+    close(db);
+  }
+}
+
+// Fill product code + language metadata for active JP rows missing it,
+// without refetching the listing (e.g. a one-off backfill).
+async function backfillMetadata({ folder = ROOT, concurrency = CONCURRENCY_DEFAULT } = {}) {
+  const db = catalogDb.openCatalog(folder);
+  try {
+    const working = catalogDb.getRegionRecords(db, "jp");
+    const stats = await enrichJpMetadata(working, {
+      concurrency,
+      onProgress: () => catalogDb.updateListingRecords(db, "jp", working),
+    });
+    catalogDb.updateListingRecords(db, "jp", working);
+    console.log(
+      `✅ JP metadata backfill: candidates=${stats.candidates} updated=${stats.updated} failed=${stats.failed}`
+    );
+    return stats;
   } finally {
     close(db);
   }
@@ -596,13 +712,18 @@ async function run({
 
 if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
-  run({
-    folder: args.folder ? path.resolve(args.folder) : ROOT,
-    force: Boolean(args.force),
-    concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT,
-    all: Boolean(args.all),
-    enrich: args.enrich ? true : undefined,
-  }).catch((error) => {
+  const folder = args.folder ? path.resolve(args.folder) : ROOT;
+  const task = args["backfill-metadata"] ? backfillMetadata : run;
+  const options = args["backfill-metadata"]
+    ? { folder, concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT }
+    : {
+        folder,
+        force: Boolean(args.force),
+        concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT,
+        all: Boolean(args.all),
+        enrich: args.enrich ? true : undefined,
+      };
+  task(options).catch((error) => {
     console.error(error);
     process.exit(1);
   });
@@ -616,6 +737,8 @@ module.exports = {
   extractPageMeta,
   mergeJpRows,
   jpEnrichCandidates,
+  jpMetadataCandidates,
+  enrichJpMetadata,
   fetchJpSaleItems,
   enrichJpProducts,
   run,
