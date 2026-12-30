@@ -18,7 +18,7 @@ const REGION_CODES_ALL = ["us", "jp", "hk", "eu", "as"];
 const ENABLE_TITLE_FALLBACK = true;
 const STRICT_URLKEY_FILE = path.resolve(__dirname, "strict_urlkeys.txt");
 
-// Exclude unwanted FireRed language variants from merging
+// Exclude unwanted FireRed and LeafGreen language variants from merging
 const EXCLUDED_MERGE_SLUGS = new Set([
   "spanish-pokemon-firered-version-switch",
   "french-pokemon-firered-version-switch",
@@ -26,6 +26,12 @@ const EXCLUDED_MERGE_SLUGS = new Set([
   "pokemon-version-rouge-feu-switch",
   "pokemon-edicion-rojo-fuego-switch",
   "pokemon-feuerrote-edition-switch",
+  "spanish-pokemon-leafgreen-version-switch",
+  "french-pokemon-leafgreen-version-switch",
+  "pokemon-versione-verde-foglia-switch",
+  "pokemon-version-vert-feuille-switch",
+  "pokemon-edicion-verde-hoja-switch",
+  "pokemon-blattgrune-edition-switch",
 ]);
 
 // Explicit cross-region matches for products that don't share automatic match keys.
@@ -51,15 +57,24 @@ const MANUAL_MATCHES = {
     "70010000118613": {
       nsuid: "70010000118614",
     },
+    "70010000118618": {
+      nsuid: "70010000118619",
+    },
   },
   hk: {
     "70010000118613": {
       nsuid: "70010000118616",
     },
+    "70010000118618": {
+      nsuid: "70010000118621",
+    },
   },
   as: {
     "70010000118613": {
       nsuid: "70010000118617",
+    },
+    "70010000118618": {
+      nsuid: "70010000118622",
     },
   },
 };
@@ -505,6 +520,10 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
       row.urlKey = "pokemon-firered-version-switch";
       row.title = "Pokémon FireRed Version";
       row.url = "/us/store/products/pokemon-firered-version-switch/";
+    } else if (getUrlKey(row) === "english-pokemon-leafgreen-version-switch") {
+      row.urlKey = "pokemon-leafgreen-version-switch";
+      row.title = "Pokémon LeafGreen Version";
+      row.url = "/us/store/products/pokemon-leafgreen-version-switch/";
     }
   }
 

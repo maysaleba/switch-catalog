@@ -410,3 +410,65 @@ test("merge FireRed English listing and drop other language variants", () => {
   assert.equal(games[0].nsuid_as, "70010000118617");
   assert.equal(games[0].url, "/us/store/products/pokemon-firered-version-switch/");
 });
+
+test("merge LeafGreen English listing and drop other language variants", () => {
+  const usEnglish = {
+    title: "(English) Pokémon LeafGreen Version",
+    urlKey: "english-pokemon-leafgreen-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_us: "70010000118618",
+    active_in_base: true,
+  };
+  const usSpanish = {
+    title: "(Spanish) Pokémon LeafGreen Version",
+    urlKey: "spanish-pokemon-leafgreen-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_us: "70010000118625",
+    active_in_base: true,
+  };
+  const euEnglish = {
+    title: "Pokémon LeafGreen Version",
+    urlKey: "pokemon-leafgreen-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000118619",
+    active_in_base: true,
+  };
+  const euItalian = {
+    title: "Pokémon Versione Verde Foglia",
+    urlKey: "pokemon-versione-verde-foglia-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000118636",
+    active_in_base: true,
+  };
+  const hkEnglish = {
+    title: "Pokémon LeafGreen Version（英文版）",
+    urlKey: "pok-mon-leafgreen-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_hk: "70010000118621",
+    active_in_base: true,
+  };
+  const asEnglish = {
+    title: "Pokémon LeafGreen Version",
+    urlKey: "pokemon-leafgreen-version-switch",
+    platform: "Nintendo Switch",
+    nsuid_as: "70010000118622",
+    active_in_base: true,
+  };
+
+  const { games } = merge.mergeCatalogs({
+    us: [usEnglish, usSpanish],
+    jp: [],
+    hk: [hkEnglish],
+    eu: [euEnglish, euItalian],
+    as: [asEnglish],
+  });
+
+  assert.equal(games.length, 1);
+  assert.equal(games[0].urlKey, "pokemon-leafgreen-version-switch");
+  assert.equal(games[0].title, "Pokémon LeafGreen Version");
+  assert.equal(games[0].url, "/us/store/products/pokemon-leafgreen-version-switch/");
+  assert.equal(games[0].nsuid_us, "70010000118618");
+  assert.equal(games[0].nsuid_eu, "70010000118619");
+  assert.equal(games[0].nsuid_hk, "70010000118621");
+  assert.equal(games[0].nsuid_as, "70010000118622");
+});
