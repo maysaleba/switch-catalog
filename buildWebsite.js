@@ -33,7 +33,13 @@ function loadMembership(folder) {
   if (!fs.existsSync(catalogFile)) return null;
   const catalog = catalogDb.openCatalog(folder);
   try {
-    return catalogDb.getLatestMembership(catalog);
+    const membership = catalogDb.getLatestMembership(catalog);
+    // EU's listing is the whole EU catalog, and Solr's `price_has_discount_b`
+    // only reflects the core EU store — it misses discounts that exist only in
+    // AU/NZ/NO/PL/CH. Using it as a sale gate would hide those real discounts,
+    // so fall back to the cached sale window for EU countries.
+    delete membership.eu;
+    return membership;
   } finally {
     close(catalog);
   }
