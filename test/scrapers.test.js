@@ -2,7 +2,12 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
+const { close } = require("../db");
+const catalogDb = require("../catalogDb");
 const ph = require("../fetchPh");
 const eu = require("../fetchEu");
 const us = require("../fetchUs");
@@ -435,8 +440,6 @@ test("HK merge keeps prior active_in_base sticky like the legacy append-only bas
 });
 
 // ---------------- Backfill modes and explicit on-sale flags ----------------
-const catalogDb = require("../catalogDb");
-
 test("EU mapping carries explicit discount flag", () => {
   const onSale = eu.mapDoc({ nsuid_txt: ["70010000000001"], title: "A", price_has_discount_b: true });
   const regular = eu.mapDoc({ nsuid_txt: ["70010000000002"], title: "B", price_has_discount_b: false });
@@ -452,6 +455,93 @@ test("US hit mapping carries explicit discount flag", () => {
   assert.equal(us.usHitOnSale({}), false);
   const row = us.mapUsHit({ nsuid: "1", title: "X", price: { discounted: false } });
   assert.equal(row.us_on_sale, false);
+});
+
+test("US hit mapping falls back to gameGenreLabels and normalizes aliases", () => {
+  const row = us.mapUsHit({
+    nsuid: "70010000002617",
+    title: "White Box Quiz",
+    price: { discounted: false },
+    gameGenreLabels: ["Action", "Role playing", "Action", "", "Shooting"],
+  });
+  assert.deepEqual(row.genres, ["Action", "Role-playing", "Shooter"]);
+  // Legacy genres win when the index still returns them.
+  const legacy = us.mapUsHit({
+    nsuid: "70010000002618",
+    title: "Legacy",
+    genres: ["Adventure", "Puzzle"],
+    gameGenreLabels: ["Action"],
+  });
+  assert.deepEqual(legacy.genres, ["Adventure", "Puzzle"]);
+});
+
+test("US genre backfill derives Algolia object IDs from NSUIDs", () => {
+  assert.equal(us.algoliaObjectIdFromNsuid("70010000002617"), "7100002617");
+  assert.equal(us.algoliaObjectIdFromNsuid("70010000118643"), "7100118643");
+  assert.equal(us.algoliaObjectIdFromNsuid("70050000070161"), "7500070161");
+  assert.equal(us.algoliaObjectIdFromNsuid("1234"), null);
+});
+
+test("US genre backfill fills empty genres from Algolia gameGenreLabels", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "switch-catalog-genres-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "state");
+  const started = "2026-01-01T00:00:00.000Z";
+  const db = catalogDb.openCatalog(folder);
+  catalogDb.saveRegionSnapshot(
+    db,
+    "us",
+    [
+      {
+        nsuid_us: "70010000002617",
+        title: "Empty Game",
+        platform: "Nintendo Switch",
+        genres: [],
+        active_in_base: true,
+      },
+      {
+        nsuid_us: "70050000045520",
+        title: "DLC Row",
+        platform: "Nintendo Switch",
+        genres: [],
+        active_in_base: true,
+      },
+      {
+        nsuid_us: "70010000000025",
+        title: "Has Genres",
+        platform: "Nintendo Switch",
+        genres: ["Adventure"],
+        active_in_base: true,
+      },
+    ],
+    {
+      started,
+      currentNsuids: new Set(["70010000002617", "70050000045520", "70010000000025"]),
+    }
+  );
+  close(db);
+
+  const requested = [];
+  const findObjects = async (ids) => {
+    requested.push(...ids);
+    return [
+      { objectID: "7100002617", nsuid: "70010000002617", gameGenreLabels: ["Puzzle"] },
+      { objectID: "7500045520", nsuid: "70050000045520", gameGenreLabels: [] },
+    ];
+  };
+  const summary = await us.backfillGenres({ folder, findObjects, log: () => {} });
+  assert.deepEqual(requested, ["7100002617", "7500045520"]);
+  assert.equal(summary.missing, 2);
+  assert.equal(summary.filled, 1);
+
+  const readDb = catalogDb.openCatalog(folder);
+  try {
+    assert.deepEqual(catalogDb.getListing(readDb, "us", "70010000002617").genres, ["Puzzle"]);
+    assert.deepEqual(catalogDb.getListing(readDb, "us", "70050000045520").genres, []);
+    assert.deepEqual(catalogDb.getListing(readDb, "us", "70010000000025").genres, ["Adventure"]);
+  } finally {
+    close(readDb);
+  }
 });
 
 test("PH all-catalog mapping activates non-sale rows while keeping sale flag", () => {

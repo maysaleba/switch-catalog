@@ -89,6 +89,13 @@ function uc(s) {
 function isNonEmpty(s) {
   return s != null && (typeof s !== "string" || s.trim().length > 0);
 }
+function normalizeGenreList(genres) {
+  if (!Array.isArray(genres)) return [];
+  return genres
+    .filter((item) => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 function normalizeNsuid(region, nsuidRaw) {
   if (!nsuidRaw) return null;
   let s = String(nsuidRaw).trim();
@@ -494,6 +501,16 @@ function appendRegionFields(base, region, matched, { onRaise } = {}) {
     base.description = String(matched.description).trim();
   }
 
+  // Fill missing genres from the EU listing (`pretty_game_categories_txt` is
+  // English and matches the site vocabulary). JP tags are Japanese and HK/AS
+  // listings carry no genres, so only EU is used.
+  if (region === "eu") {
+    const matchedGenres = normalizeGenreList(matched?.genres);
+    if (matchedGenres.length && normalizeGenreList(base.genres).length === 0) {
+      base.genres = matchedGenres;
+    }
+  }
+
   if (matched && matched.active_in_base === true) {
     if (base.active_in_base !== true && typeof onRaise === "function") onRaise();
     base.active_in_base = true;
@@ -677,6 +694,10 @@ function mergeCatalogs({ us, jp, hk, eu, as: asRows }) {
       }
       if (!isNonEmpty(existing.description) && isNonEmpty(item.description)) {
         existing.description = String(item.description).trim();
+      }
+      const itemGenres = normalizeGenreList(item.genres);
+      if (normalizeGenreList(existing.genres).length === 0 && itemGenres.length) {
+        existing.genres = itemGenres;
       }
       if (item.active_in_base === true && existing.active_in_base !== true) {
         activeRaiseCounts.eu += 1;

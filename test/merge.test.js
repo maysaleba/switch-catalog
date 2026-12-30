@@ -97,6 +97,94 @@ test("merge carries an EU description onto the US-based entry", () => {
   assert.equal(games[0].description, "Short EU hook");
 });
 
+test("merge fills missing genres from the matched EU listing", () => {
+  const usRow = baseUs({ genres: [] });
+  const euRow = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000021",
+    genres: ["Action", "Puzzle"],
+    active_in_base: true,
+  };
+  const { games } = merge.mergeCatalogs({ us: [usRow], jp: [], hk: [], eu: [euRow], as: [] });
+  assert.equal(games.length, 1);
+  assert.deepEqual(games[0].genres, ["Action", "Puzzle"]);
+});
+
+test("merge keeps US genres and does not use Japanese JP tags", () => {
+  const withGenres = baseUs({
+    urlKey: "with-genres-switch",
+    nsuid_us: "70010000000031",
+    productCode_us: "HACPAAAA2",
+    genres: ["Adventure"],
+  });
+  const emptyGenres = baseUs({
+    title: "Beta Game",
+    urlKey: "beta-game-switch",
+    nsuid_us: "70010000000032",
+    productCode_us: "HACPAAAA3",
+    genres: [],
+  });
+  const jpRow = {
+    title: "Beta Game",
+    urlKey: "beta-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_jp: "D70010000000033",
+    productCode_jp: "HACPBBBB3",
+    genres: ["アクション", "アドベンチャー"],
+    active_in_base: true,
+  };
+  const euRow = {
+    title: "Alpha Game",
+    urlKey: "with-genres-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000000034",
+    productCode_eu: "HACPEU001",
+    genres: ["Puzzle"],
+    active_in_base: true,
+  };
+  const { games } = merge.mergeCatalogs({
+    us: [withGenres, emptyGenres],
+    jp: [jpRow],
+    hk: [],
+    eu: [euRow],
+    as: [],
+  });
+  assert.deepEqual(games.find((g) => g.urlKey === "with-genres-switch").genres, ["Adventure"]);
+  assert.equal((games.find((g) => g.urlKey === "beta-game-switch").genres || []).length, 0);
+});
+
+test("merge fills empty genres from a duplicate-slug EU leftover", () => {
+  const usRow = baseUs({ genres: [] });
+  const euMatched = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70050000000002",
+    genres: [],
+    active_in_base: true,
+  };
+  const euDuplicate = {
+    title: "Alpha Game",
+    urlKey: "alpha-game-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000009999",
+    genres: ["Action", "Adventure"],
+    active_in_base: true,
+  };
+  const { games, summary } = merge.mergeCatalogs({
+    us: [usRow],
+    jp: [],
+    hk: [],
+    eu: [euMatched, euDuplicate],
+    as: [],
+  });
+  assert.equal(summary.euBaseDuplicateSkipped, 1);
+  const alpha = games.find((row) => row.urlKey === "alpha-game-switch");
+  assert.deepEqual(alpha.genres, ["Action", "Adventure"]);
+});
+
 test("merge uses title fallback when url keys differ", () => {
   const usRow = baseUs({
     urlKey: "completely-different-us-slug",

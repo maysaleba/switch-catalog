@@ -72,6 +72,40 @@ function usHitOnSale(hit) {
   return false;
 }
 
+// Algolia's US index no longer returns the legacy `genres` field; the current
+// genre list lives in `gameGenreLabels`. Map its spellings onto the vocabulary
+// already used by the site's genre filter and existing US/EU rows.
+const US_GENRE_LABEL_ALIASES = {
+  "role playing": "Role-playing",
+  shooting: "Shooter",
+  "narrative adventure": "Adventure",
+  tabletop: "Board game",
+  application: "Utility",
+  pinball: "Arcade",
+};
+
+function normalizeUsGenreLabels(labels) {
+  if (!Array.isArray(labels)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of labels) {
+    if (typeof raw !== "string") continue;
+    const label = raw.trim();
+    if (!label) continue;
+    const mapped = US_GENRE_LABEL_ALIASES[label.toLowerCase()] || label;
+    const key = mapped.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(mapped);
+  }
+  return out;
+}
+
+function usGenres(hit) {
+  const legacy = normalizeUsGenreLabels(hit?.genres);
+  return legacy.length ? legacy : normalizeUsGenreLabels(hit?.gameGenreLabels);
+}
+
 function mapUsHit(h) {
   return {
     title: h.title || "",
@@ -79,7 +113,7 @@ function mapUsHit(h) {
     url: h.url || "",
     urlKey: h.urlKey || "",
     platform: h.platform || "Nintendo Switch",
-    genres: Array.isArray(h.genres) ? h.genres : [],
+    genres: usGenres(h),
     releaseDate: h.releaseDate || "",
     imageSquare: h.productImageSquare || "",
     imageKey: h.productImage || "",
@@ -125,6 +159,7 @@ const US_HIT_FIELDS = [
   "urlKey",
   "platform",
   "genres",
+  "gameGenreLabels",
   "releaseDate",
   "productImageSquare",
   "productImage",
@@ -496,6 +531,97 @@ function resolveUSUrl(raw) {
   return `https://www.nintendo.com${raw.startsWith("/") ? "" : "/"}${raw}`;
 }
 
+// ---------- Genre backfill ----------
+const ALGOLIA_OBJECTS_ENDPOINT = "https://u3b6gr4ua3-dsn.algolia.net/1/indexes/*/objects";
+const GENRE_BACKFILL_BATCH = 500;
+
+// Algolia's US objectID is derived from the 14-digit NSUID by dropping digits
+// at positions 1, 2, 6 and 7 (e.g. 70010000002617 -> 7100002617).
+function algoliaObjectIdFromNsuid(nsuid) {
+  const digits = String(nsuid ?? "").replace(/\D+/g, "");
+  if (digits.length !== 14) return null;
+  return `${digits[0]}${digits[3]}00${digits.slice(-6)}`;
+}
+
+async function fetchGenreLabelsByObjectIds(objectIds) {
+  const { data } = await safePost(
+    ALGOLIA_OBJECTS_ENDPOINT,
+    {
+      requests: objectIds.map((id) => ({
+        indexName: US_ALGOLIA_INDEX,
+        objectID: id,
+        attributesToRetrieve: ["nsuid", "gameGenreLabels"],
+      })),
+    },
+    US_ALGOLIA_HEADERS
+  );
+  return data.results || [];
+}
+
+// One-off repair for existing US listings: earlier scrapes stored `genres`
+// from a field Algolia no longer returns, so rows added since then have [].
+// Look up each missing row by its derived objectID and fill from
+// `gameGenreLabels`. DLC and most bundle rows have no labels and stay empty.
+async function backfillGenres({
+  folder = ROOT,
+  findObjects = fetchGenreLabelsByObjectIds,
+  batchSize = GENRE_BACKFILL_BATCH,
+  log = console.log,
+} = {}) {
+  const db = catalogDb.openCatalog(folder);
+  try {
+    const rows = catalogDb.getRegionRecords(db, "us");
+    const missing = rows.filter((row) => {
+      if (normalizeUsGenreLabels(row.genres).length) return false;
+      return Boolean(algoliaObjectIdFromNsuid(row.nsuid_us ?? row.nsuid));
+    });
+    const updated = [];
+    let notFound = 0;
+    let batches = 0;
+
+    for (let i = 0; i < missing.length; i += batchSize) {
+      const batch = missing.slice(i, i + batchSize);
+      const objectIds = batch.map((row) => algoliaObjectIdFromNsuid(row.nsuid_us ?? row.nsuid));
+      const results = await findObjects(objectIds);
+      batches += 1;
+      results.forEach((hit, index) => {
+        const row = batch[index];
+        if (!row) return;
+        if (!hit || !hit.nsuid) {
+          notFound += 1;
+          return;
+        }
+        const genres = normalizeUsGenreLabels(hit.gameGenreLabels);
+        if (genres.length) {
+          row.genres = genres;
+          updated.push(row);
+        }
+      });
+      if (missing.length > batchSize && (batches % 10 === 0 || i + batchSize >= missing.length)) {
+        log(
+          `Genre backfill: ${Math.min(i + batchSize, missing.length)}/${missing.length} checked, ${updated.length} filled`
+        );
+      }
+    }
+
+    if (updated.length) catalogDb.updateListingRecords(db, "us", updated);
+    const summary = {
+      missing: missing.length,
+      filled: updated.length,
+      stillEmpty: missing.length - updated.length,
+      notFound,
+      batches,
+    };
+    log(
+      `✅ US genre backfill: missing=${summary.missing} filled=${summary.filled} ` +
+        `stillEmpty=${summary.stillEmpty} notFound=${summary.notFound} batches=${summary.batches}`
+    );
+    return summary;
+  } finally {
+    close(db);
+  }
+}
+
 // ---------- Merge ----------
 function mergeUsRows(priorRows, fetchedRows, now) {
   const inBase = new Map();
@@ -709,6 +835,11 @@ if (require.main === module) {
         console.error(error);
         process.exit(1);
       });
+  } else if (args["backfill-genres"]) {
+    backfillGenres({ folder }).catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
   } else {
     run({
       folder,
@@ -732,6 +863,11 @@ module.exports = {
   fetchUSGamesOnSale,
   fetchUSAllGames,
   fetchUSNewGames,
+  normalizeUsGenreLabels,
+  usGenres,
+  algoliaObjectIdFromNsuid,
+  fetchGenreLabelsByObjectIds,
+  backfillGenres,
   mapUsHit,
   usHitOnSale,
   mergeUsRows,

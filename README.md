@@ -73,7 +73,7 @@ node mergeCatalog.js
 
 To run a single group locally (same groups as the workflow): `node fetchUs.js` for `us`; `node fetchEu.js` for `eu`; `node fetchPh.js`, `node fetchJp.js`, `node fetchHk.js` for `asia`; then `node getPrices.js <all|us|eu|asia>`, `node trackLowest.js`, and `node buildWebsite.js --output output/switch-data`.
 
-- `fetchUs.js`: Algolia deals fetch + product-code enrichment (`--check-url`, `--refresh-nsuid`). The Algolia `productGallery` image entries are stored as `screenshots` (a previous gallery is kept when a fetch returns none).
+- `fetchUs.js`: Algolia deals fetch + product-code enrichment (`--check-url`, `--refresh-nsuid`, `--backfill-genres`). Genres come from Algolia's `gameGenreLabels` (the legacy `genres` field is no longer returned) and are normalized to the site's genre vocabulary; `--backfill-genres` repairs existing US listings that have an empty genre list. The Algolia `productGallery` image entries are stored as `screenshots` (a previous gallery is kept when a fetch returns none).
 - `fetchEu.js`: EU search fetch; maps the listing's `product_catalog_description_s` (or `excerpt`) to `description`, which merge carries onto the US-based entry when the US row has none.
 - `fetchEu.js`: Nintendo EU search API.
 - `fetchJp.js`: JP listing API with Playwright bearer capture + item-page product code/platform/language enrichment (`--force`, `--concurrency`).
@@ -295,7 +295,7 @@ Manual runs from the Actions UI (or an API call without `probe_first`) always ru
 All triggers (probe cron, scheduled `price_group` crons, manual runs) share the workflow-level `switch-data-pages` concurrency group with `cancel-in-progress: false`, so they never run at the same time. A trigger that arrives while another run is active becomes pending and starts when the active run finishes, restoring that run's saved state — so a probe-first run queued behind a scheduled scrape sees the fresh baseline and exits as "unchanged" instead of re-scraping. Note that GitHub keeps only one pending run per group: if a third trigger arrives before the pending one starts, the pending run is canceled (the active run is not). Keep cron intervals longer than the slowest full refresh (up to 180 minutes) and avoid stacking probe + scheduled triggers in the same minute.
 
 1. Runs `npm test`, restores the latest encrypted state asset from the draft release identified by the `STATE_RELEASE_ID` repository variable (decrypted with `SWITCH_STATE_KEY`), and installs Playwright Chromium when needed.
-2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (imports the repository's `hltb.json` and `metacritic_switch.csv`), and `popularity.js`.
+2. Runs the selected regional scrapers in parallel (shared `catalog.sqlite` with a 30s busy timeout), then `fetchUs.js --backfill-genres` (fills empty US genre lists from Algolia `gameGenreLabels`), `mergeCatalog.js`, `getPrices.js <group>`, `trackLowest.js`, `importReference.js` (imports the repository's `hltb.json` and `metacritic_switch.csv`), and `popularity.js`.
 3. Builds `switch.sqlite`, verifies it, and exports `output/switch-data`.
 4. Saves a new encrypted snapshot, verifies the restore, uploads it to the draft release, and prunes old snapshots to keep the seed plus seven recent runs.
 5. Deploys `_site/switch-data` to GitHub Pages; the site is served at `/switch-catalog/switch-data/`.

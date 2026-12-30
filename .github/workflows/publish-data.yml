@@ -290,6 +290,10 @@ jobs:
           done
           exit "$failed"
 
+      - name: Backfill missing US genres
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: node fetchUs.js --backfill-genres
+
       - name: Merge catalogs
         if: ${{ steps.gate.outputs.run == 'true' }}
         run: node mergeCatalog.js
