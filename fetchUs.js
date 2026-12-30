@@ -64,7 +64,204 @@ function keyOf(hit) {
   return hit && (hit.nsuid || hit.nsuid_us || hit.objectID);
 }
 
-async function fetchUSGamesOnSale() {
+// Explicit discount indicator for a US Algolia hit.
+function usHitOnSale(hit) {
+  if (hit?.price && typeof hit.price.discounted === "boolean") return hit.price.discounted === true;
+  if (Array.isArray(hit?.deals)) return hit.deals.includes("On sale");
+  if (Array.isArray(hit?.topLevelFilters)) return hit.topLevelFilters.includes("Deals");
+  return false;
+}
+
+function mapUsHit(h) {
+  return {
+    title: h.title || "",
+    nsuid_us: h.nsuid || "",
+    url: h.url || "",
+    urlKey: h.urlKey || "",
+    platform: h.platform || "Nintendo Switch",
+    genres: Array.isArray(h.genres) ? h.genres : [],
+    releaseDate: h.releaseDate || "",
+    imageSquare: h.productImageSquare || "",
+    imageKey: h.productImage || "",
+    publisher: h.softwarePublisher || "",
+    dlcType: h.dlcType || "",
+    playerCount: h.playerCount || "",
+    screenshots: galleryScreenshots(h),
+    us_on_sale: usHitOnSale(h),
+  };
+}
+
+// ---------- US all-catalog enumeration (facet-partitioned) ----------
+const US_ALL_FILTERS = '(corePlatforms:"Nintendo Switch" OR corePlatforms:"Nintendo Switch 2")';
+const US_ALL_FACETS = [
+  "priceRange",
+  "platform",
+  "contentRatingCode",
+  "hasDlc",
+  "availability",
+  "editions",
+  "dlcType",
+  "deals",
+  "nsoFeatures",
+  "playerCount",
+  "topLevelFilters",
+  "_collections",
+  "gameGenreLabels",
+  "waysToPlayLabels",
+  "tagLabels",
+  "gameFeatureLabels",
+  "genres",
+  "stockStatus",
+  "contentRating.code",
+  "softwarePublisher",
+  "softwareDeveloper",
+  "franchises",
+  "contentDescriptors.label",
+];
+const US_HIT_FIELDS = [
+  "title",
+  "nsuid",
+  "url",
+  "urlKey",
+  "platform",
+  "genres",
+  "releaseDate",
+  "productImageSquare",
+  "productImage",
+  "softwarePublisher",
+  "dlcType",
+  "playerCount",
+  "productGallery",
+  "price",
+  "deals",
+  "topLevelFilters",
+];
+const US_ALGOLIA_INDEX = "store_game_en_us_title_asc";
+const US_ALGOLIA_HEADERS = {
+  "Content-Type": "application/json",
+  "x-algolia-agent": "Algolia for JavaScript (4.23.2); Browser",
+  "x-algolia-application-id": "U3B6GR4UA3",
+  "x-algolia-api-key": "a29c6927638bfd8cee23993e51e721c9",
+};
+const US_PAGE_SIZE = 200;
+
+function quoteFacetValue(attr, value) {
+  if (attr === "hasDlc" || attr === "isSalableQty") return String(value);
+  if (/^(true|false)$/i.test(String(value))) return String(value);
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Algolia's search API caps pagination at 1,000 hits, so enumerate the full
+ * catalog by recursively partitioning with facet filters until each leaf is
+ * <=1,000 hits. Splits are disjoint (value buckets + NOT-all-values leftover).
+ */
+async function fetchUSAllGames() {
+  console.log("▶️ Starting US all-catalog fetch (facet-partitioned)...");
+  const endpoint = `https://u3b6gr4ua3-dsn.algolia.net/1/indexes/${US_ALGOLIA_INDEX}/query`;
+  const hitsByNsuid = new Map();
+  let requests = 0;
+  let leaves = 0;
+
+  async function post(payload) {
+    requests++;
+    const { data } = await safePost(endpoint, payload, US_ALGOLIA_HEADERS);
+    return data;
+  }
+
+  async function fetchLeaf(filters) {
+    let page = 0;
+    let nbPages = 1;
+    do {
+      const data = await post({
+        query: "",
+        filters,
+        hitsPerPage: US_PAGE_SIZE,
+        page,
+        attributesToRetrieve: US_HIT_FIELDS,
+      });
+      nbPages = data.nbPages || 0;
+      for (const hit of data.hits || []) {
+        const id = String(keyOf(hit) || "");
+        if (id && !hitsByNsuid.has(id)) hitsByNsuid.set(id, hit);
+      }
+      page++;
+    } while (page < nbPages);
+    leaves++;
+  }
+
+  async function enumerate(filters) {
+    const data = await post({
+      query: "",
+      filters,
+      hitsPerPage: 0,
+      page: 0,
+      facets: US_ALL_FACETS,
+      maxValuesPerFacet: 1000,
+    });
+    const count = data.nbHits || 0;
+    if (count === 0) return;
+    if (count <= 1000) return fetchLeaf(filters);
+
+    // 1) Prefer a complete, small-cardinality facet for a multi-way split.
+    let multi = null;
+    for (const attr of US_ALL_FACETS) {
+      const f = data.facets?.[attr];
+      if (!f) continue;
+      const entries = Object.entries(f);
+      if (!entries.length || entries.length > 12) continue;
+      const sum = entries.reduce((s, [, c]) => s + c, 0);
+      const missing = count - sum;
+      if (missing < 0) continue;
+      const maxChild = Math.max(missing, ...entries.map(([, c]) => c));
+      if (maxChild >= count) continue;
+      if (!multi || maxChild < multi.maxChild) multi = { attr, entries, missing, maxChild };
+    }
+    if (multi) {
+      const jobs = multi.entries.map(
+        ([v]) => `${filters} AND ${multi.attr}:${quoteFacetValue(multi.attr, v)}`
+      );
+      if (multi.missing > 0) {
+        const nots = multi.entries
+          .map(([v]) => `NOT ${multi.attr}:${quoteFacetValue(multi.attr, v)}`)
+          .join(" AND ");
+        jobs.push(`${filters} AND ${nots}`);
+      }
+      for (const job of jobs) await enumerate(job);
+      return;
+    }
+
+    // 2) Fall back to a binary split on the largest single facet value.
+    let bin = null;
+    for (const attr of US_ALL_FACETS) {
+      const entries = Object.entries(data.facets?.[attr] || {}).sort((a, b) => b[1] - a[1]);
+      if (!entries.length) continue;
+      const [v, c] = entries[0];
+      if (c >= count) continue;
+      const maxChild = Math.max(c, count - c);
+      if (!bin || maxChild < bin.maxChild) bin = { attr, v, maxChild };
+    }
+    if (!bin) {
+      console.warn(`⚠️ US enumeration: no split for ${count} hits; truncating leaf.`);
+      return fetchLeaf(filters);
+    }
+    const clause = `${bin.attr}:${quoteFacetValue(bin.attr, bin.v)}`;
+    await enumerate(`${filters} AND ${clause}`);
+    await enumerate(`${filters} AND NOT ${clause}`);
+  }
+
+  await enumerate(US_ALL_FILTERS);
+  const unique = Array.from(hitsByNsuid.values())
+    .map(mapUsHit)
+    .filter((row) => !isGenericUrlKey(row.urlKey, row.url));
+  console.log(
+    `▶️ Completed US all-catalog fetch: ${unique.length} unique (requests=${requests}, leaves=${leaves})`
+  );
+  return unique;
+}
+
+async function fetchUSGamesOnSale({ all = false } = {}) {
+  if (all) return fetchUSAllGames();
   console.log("▶️ Starting US games fetch...");
   const indices = ["store_game_en_us_title_asc", "store_game_en_us_title_des"];
   const headers = {
@@ -147,21 +344,7 @@ async function fetchUSGamesOnSale() {
   const combined = allResults.flat();
 
   const unique = Array.from(new Map(combined.map((h) => [h.nsuid, h])).values())
-    .map((h) => ({
-      title: h.title || "",
-      nsuid_us: h.nsuid || "",
-      url: h.url || "",
-      urlKey: h.urlKey || "",
-      platform: h.platform || "Nintendo Switch",
-      genres: Array.isArray(h.genres) ? h.genres : [],
-      releaseDate: h.releaseDate || "",
-      imageSquare: h.productImageSquare || "",
-      imageKey: h.productImage || "",
-      publisher: h.softwarePublisher || "",
-      dlcType: h.dlcType || "",
-      playerCount: h.playerCount || "",
-      screenshots: galleryScreenshots(h),
-    }))
+    .map(mapUsHit)
     .filter((row) => !isGenericUrlKey(row.urlKey, row.url));
 
   console.log(`▶️ Completed US games fetch. Total unique: ${unique.length}`);
@@ -291,6 +474,7 @@ function mergeUsRows(priorRows, fetchedRows, now) {
     merged.publisher = pick(base.publisher, merged.publisher);
     merged.dlcType = pick(base.dlcType, merged.dlcType);
     merged.playerCount = pick(base.playerCount, merged.playerCount);
+    if (base.us_on_sale != null) merged.us_on_sale = base.us_on_sale;
     // Keep the previous gallery when today's listing has no screenshots.
     const screenshots =
       Array.isArray(base.screenshots) && base.screenshots.length
@@ -323,6 +507,8 @@ function mergeUsRows(priorRows, fetchedRows, now) {
 async function enrichProductCodes(working, now, onProgress) {
   const toProcess = working.filter((row) => {
     if (!row.active_in_base) return false;
+    // Skip rows explicitly known to be not on sale (all-catalog backfill rows).
+    if (row.us_on_sale === false) return false;
     const code = row.productCode_us;
     if (code === "") return false;
     if (normalizeProductCode(code)) return false;
@@ -365,8 +551,9 @@ async function enrichProductCodes(working, now, onProgress) {
   return { candidates: toProcess.length, processed, found, markedEmpty, markedNull };
 }
 
-async function run({ folder = ROOT, started = new Date().toISOString() } = {}) {
-  const fetched = await fetchUSGamesOnSale();
+async function run({ folder = ROOT, started = new Date().toISOString(), all = false, enrich } = {}) {
+  const doEnrich = enrich == null ? !all : enrich;
+  const fetched = await fetchUSGamesOnSale({ all });
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "us");
@@ -374,9 +561,14 @@ async function run({ folder = ROOT, started = new Date().toISOString() } = {}) {
     console.log(
       `[store.us MASTER] union=${working.length} active=${currentNsuids.size}`
     );
-    const stats = await enrichProductCodes(working, started, () => {
-      catalogDb.updateListingRecords(db, "us", working);
-    });
+    let stats = { candidates: 0, processed: 0, found: 0, markedEmpty: 0, markedNull: 0 };
+    if (doEnrich) {
+      stats = await enrichProductCodes(working, started, () => {
+        catalogDb.updateListingRecords(db, "us", working);
+      });
+    } else {
+      console.log("⏭️ Skipping US product-code enrichment (all-catalog backfill; pass --enrich to force)");
+    }
     const result = catalogDb.saveRegionSnapshot(db, "us", working, {
       started,
       generated: started,
@@ -430,7 +622,11 @@ if (require.main === module) {
         process.exit(1);
       });
   } else {
-    run({ folder }).catch((error) => {
+    run({
+      folder,
+      all: Boolean(args.all),
+      enrich: args.enrich ? true : undefined,
+    }).catch((error) => {
       console.error(error);
       process.exit(1);
     });
@@ -438,7 +634,12 @@ if (require.main === module) {
 }
 
 module.exports = {
+  US_ALL_FILTERS,
+  US_ALGOLIA_INDEX,
   fetchUSGamesOnSale,
+  fetchUSAllGames,
+  mapUsHit,
+  usHitOnSale,
   mergeUsRows,
   enrichProductCodes,
   extractProductCodeFromHtml,

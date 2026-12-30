@@ -21,6 +21,13 @@
  *   hk  unavailable — the HTML listing exposes no count; skipped.
  *
  * Run: node probeTotals.js [--only eu,us,as,jp,hk] [--skip-browser] [--no-save] [--json]
+ *      node probeTotals.js --catalog [--only ...] [--skip-browser] [--no-save] [--json]
+ *
+ * `--catalog` swaps the sale filters for full-catalog ones and stores its
+ * baselines in `catalog_totals`/`catalog_history` (separate from sale counts),
+ * so the workflow can detect newly added (including non-sale) games and run the
+ * `--all` backfill for those regions.
+ *
  * Exit code: 0 on success (including when totals changed); non-zero only when
  * a probe itself failed or state could not be read/written.
  */
@@ -31,6 +38,7 @@ const axios = require("axios");
 const { ROOT, FILES, close } = require("./db");
 const catalogDb = require("./catalogDb");
 const { parseArgs } = require("./scrapeUtils");
+const { US_ALL_FILTERS } = require("./fetchUs");
 
 const REGIONS = ["eu", "us", "as", "jp", "hk"];
 
@@ -38,6 +46,8 @@ const EU_URL = "http://search.nintendo-europe.com/en/select";
 // `price_has_discount_b:*` matches both true and false; the sale set is :true.
 const EU_SALE_FQ =
   "(type:GAME OR type:DLC) AND price_has_discount_b:true AND nsuid_txt:*";
+// Full catalog (games+DLC in any price state) for the new-games probe.
+const EU_CATALOG_FQ = "(type:GAME OR type:DLC) AND nsuid_txt:*";
 
 const US_ALGOLIA_URL =
   "https://u3b6gr4ua3-dsn.algolia.net/1/indexes/store_game_en_us_title_asc/query";
@@ -54,6 +64,8 @@ const PH_API = "https://search.nintendo.jp/nintendo_soft_ph/search.json";
 
 const JP_LISTING_PAGE =
   "https://store-jp.nintendo.com/list/software?softType=TITLE&isSale=true&srule=most-popular&page=1";
+const JP_LISTING_PAGE_ALL =
+  "https://store-jp.nintendo.com/list/software?softType=TITLE&srule=most-popular&page=1";
 const JP_SEARCH_PATH =
   "/mobify/proxy/api/custom/search/v1/organizations/f_ecom_bfgj_prd/search";
 const JP_UA =
@@ -93,6 +105,11 @@ function parsePhSaleTotal(data) {
     return toFiniteNumber(facet["1"]);
   }
   return null;
+}
+
+/** Full catalog size from the PH search API (`result.total`). */
+function parsePhCatalogTotal(data) {
+  return toFiniteNumber(data?.result?.total);
 }
 
 /**
@@ -156,7 +173,34 @@ async function probeAs() {
   return parsePhSaleTotal(data);
 }
 
-async function probeJp({ timeoutMs = 45000 } = {}) {
+// ---------------- Catalog-scope probes (new-game detection) ----------------
+async function probeEuCatalog() {
+  const { data } = await axios.get(EU_URL, {
+    params: { fq: EU_CATALOG_FQ, q: "*", wt: "json", rows: 0 },
+    timeout: 20000,
+  });
+  return parseEuTotal(data);
+}
+
+async function probeUsCatalog() {
+  const { data } = await axios.post(
+    US_ALGOLIA_URL,
+    { query: "", filters: US_ALL_FILTERS, hitsPerPage: 0, page: 0 },
+    { headers: US_HEADERS, timeout: 20000 }
+  );
+  return parseUsTotal(data);
+}
+
+async function probeAsCatalog() {
+  const { data } = await axios.get(PH_API, {
+    params: { limit: 1, page: 1 },
+    timeout: 30000,
+    headers: { "User-Agent": "Mozilla/5.0 (compatible; MSB-catalog-fetcher/1.0)" },
+  });
+  return parsePhCatalogTotal(data);
+}
+
+async function probeJpListing(url, { timeoutMs = 45000 } = {}) {
   const { chromium } = require("playwright");
   const browser = await chromium.launch({ headless: true });
   try {
@@ -191,7 +235,7 @@ async function probeJp({ timeoutMs = 45000 } = {}) {
             .catch(() => {});
         });
         page
-          .goto(JP_LISTING_PAGE, { waitUntil: "domcontentloaded", timeout: 30000 })
+          .goto(url, { waitUntil: "domcontentloaded", timeout: 30000 })
           .catch((error) => {
             clearTimeout(timer);
             reject(error);
@@ -206,6 +250,14 @@ async function probeJp({ timeoutMs = 45000 } = {}) {
   }
 }
 
+function probeJp({ timeoutMs } = {}) {
+  return probeJpListing(JP_LISTING_PAGE, { timeoutMs });
+}
+
+function probeJpCatalog({ timeoutMs } = {}) {
+  return probeJpListing(JP_LISTING_PAGE_ALL, { timeoutMs });
+}
+
 const PROBES = {
   eu: { run: probeEu, source: "eu:price_has_discount_b:true#numFound" },
   us: { run: probeUs, source: "us:algolia#nbHits" },
@@ -213,12 +265,23 @@ const PROBES = {
   jp: { run: probeJp, source: "jp:pagingInfo.totalCount" },
 };
 
-async function probeRegion(region, { skipBrowser = false } = {}) {
+const CATALOG_PROBES = {
+  eu: { run: probeEuCatalog, source: "eu:fq_all#numFound" },
+  us: { run: probeUsCatalog, source: "us:algolia_all#nbHits" },
+  as: { run: probeAsCatalog, source: "as:result.total" },
+  jp: { run: probeJpCatalog, source: "jp:all#pagingInfo.totalCount" },
+};
+
+function pickProbes(catalog) {
+  return catalog ? CATALOG_PROBES : PROBES;
+}
+
+async function probeRegionWith(probes, region, { skipBrowser = false } = {}) {
   if (region === "hk") return { region, count: null, reason: HK_REASON };
   if (region === "jp" && skipBrowser) {
     return { region, count: null, reason: BROWSER_REASON };
   }
-  const probe = PROBES[region];
+  const probe = probes[region];
   if (!probe) return { region, count: null, reason: "unknown region" };
   try {
     const count = await probe.run();
@@ -227,6 +290,14 @@ async function probeRegion(region, { skipBrowser = false } = {}) {
   } catch (error) {
     return { region, count: null, error: String(error?.message || error) };
   }
+}
+
+async function probeRegion(region, options = {}) {
+  return probeRegionWith(PROBES, region, options);
+}
+
+async function probeCatalogRegion(region, options = {}) {
+  return probeRegionWith(CATALOG_PROBES, region, options);
 }
 
 function parseOnly(value) {
@@ -256,13 +327,19 @@ async function run({
   save = true,
   skipBrowser = false,
   json = false,
+  catalog = false,
 } = {}) {
   const selected = (only && only.length ? only : REGIONS).filter((r) => REGIONS.includes(r));
   if (!selected.length) throw new Error(`No known regions selected: ${only}`);
 
+  const probeFn = catalog ? probeCatalogRegion : probeRegion;
+  const getTotals = catalog ? catalogDb.getCatalogTotals : catalogDb.getProbeTotals;
+  const saveTotals = catalog ? catalogDb.saveCatalogTotals : catalogDb.saveProbeTotals;
+  const appendHistory = catalog ? catalogDb.appendCatalogHistory : catalogDb.appendProbeHistory;
+
   const results = [];
   for (const region of selected) {
-    const result = await probeRegion(region, { skipBrowser });
+    const result = await probeFn(region, { skipBrowser });
     results.push(result);
   }
 
@@ -273,11 +350,11 @@ async function run({
   if (fs.existsSync(catalogFile)) {
     const db = catalogDb.openCatalog(folder);
     try {
-      previous = catalogDb.getProbeTotals(db);
+      previous = getTotals(db);
       diff = diffTotals(previous, results);
       if (save) {
-        catalogDb.saveProbeTotals(db, results, checkedAt);
-        catalogDb.appendProbeHistory(db, changedHistoryEntries(results, diff), checkedAt);
+        saveTotals(db, results, checkedAt);
+        appendHistory(db, changedHistoryEntries(results, diff), checkedAt);
       }
     } finally {
       close(db);
@@ -287,15 +364,22 @@ async function run({
     if (save) {
       const db = catalogDb.openCatalog(folder);
       try {
-        catalogDb.saveProbeTotals(db, results, checkedAt);
-        catalogDb.appendProbeHistory(db, changedHistoryEntries(results, diff), checkedAt);
+        saveTotals(db, results, checkedAt);
+        appendHistory(db, changedHistoryEntries(results, diff), checkedAt);
       } finally {
         close(db);
       }
     }
   }
 
-  const summary = { checkedAt, saved: save, results, previous, ...diff };
+  const summary = {
+    scope: catalog ? "catalog" : "sale",
+    checkedAt,
+    saved: save,
+    results,
+    previous,
+    ...diff,
+  };
 
   if (json) {
     console.log(JSON.stringify(summary));
@@ -334,7 +418,7 @@ async function run({
   return summary;
 }
 
-async function hist({ folder = ROOT, region = null, limit = 50, json = false } = {}) {
+async function hist({ folder = ROOT, region = null, limit = 50, json = false, catalog = false } = {}) {
   const catalogFile = path.join(folder, FILES.catalog);
   if (!fs.existsSync(catalogFile)) {
     console.log("No catalog state found; run probeTotals.js first.");
@@ -343,7 +427,7 @@ async function hist({ folder = ROOT, region = null, limit = 50, json = false } =
   const db = catalogDb.openCatalog(folder);
   let rows;
   try {
-    rows = catalogDb.getProbeHistory(db, { region, limit });
+    rows = catalog ? catalogDb.getCatalogHistory(db, { region, limit }) : catalogDb.getProbeHistory(db, { region, limit });
   } finally {
     close(db);
   }
@@ -352,7 +436,9 @@ async function hist({ folder = ROOT, region = null, limit = 50, json = false } =
     return rows;
   }
   if (!rows.length) {
-    console.log("No sale-count changes recorded yet.");
+    console.log(
+      catalog ? "No catalog-count changes recorded yet." : "No sale-count changes recorded yet."
+    );
     return rows;
   }
   for (const row of rows) {
@@ -367,6 +453,7 @@ async function hist({ folder = ROOT, region = null, limit = 50, json = false } =
 if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
   const folder = args.folder ? path.resolve(args.folder) : ROOT;
+  const catalog = Boolean(args.catalog);
   const task = args.history ? hist : run;
   const options = args.history
     ? {
@@ -374,6 +461,7 @@ if (require.main === module) {
         region: typeof args.history === "string" ? args.history.trim().toLowerCase() : null,
         limit: args.limit ? Number(args.limit) : 50,
         json: Boolean(args.json),
+        catalog,
       }
     : {
         folder,
@@ -381,6 +469,7 @@ if (require.main === module) {
         save: !args["no-save"],
         skipBrowser: Boolean(args["skip-browser"]),
         json: Boolean(args.json),
+        catalog,
       };
   task(options).catch((error) => {
     console.error(`probe failed: ${error?.stack || error}`);
@@ -392,19 +481,29 @@ module.exports = {
   REGIONS,
   EU_URL,
   EU_SALE_FQ,
+  EU_CATALOG_FQ,
   US_FILTERS,
+  US_ALL_FILTERS,
   PH_API,
   JP_SEARCH_PATH,
+  JP_LISTING_PAGE,
+  JP_LISTING_PAGE_ALL,
   parseEuTotal,
   parseUsTotal,
   parseJpTotal,
   parsePhSaleTotal,
+  parsePhCatalogTotal,
   diffTotals,
   probeEu,
   probeUs,
   probeAs,
   probeJp,
+  probeEuCatalog,
+  probeUsCatalog,
+  probeAsCatalog,
+  probeJpCatalog,
   probeRegion,
+  probeCatalogRegion,
   parseOnly,
   changedHistoryEntries,
   run,

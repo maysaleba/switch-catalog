@@ -187,6 +187,56 @@ test("changedHistoryEntries maps changed diffs and drops new baselines", () => {
   ]);
 });
 
+test("catalog probes use full-catalog filters and totals", () => {
+  assert.ok(probe.EU_CATALOG_FQ.includes("nsuid_txt:*"));
+  assert.ok(!probe.EU_CATALOG_FQ.includes("price_has_discount_b"));
+  assert.ok(!probe.US_ALL_FILTERS.includes("topLevelFilters"));
+  assert.ok(!probe.JP_LISTING_PAGE_ALL.includes("isSale"));
+  assert.ok(probe.JP_LISTING_PAGE.includes("isSale=true"));
+  assert.equal(probe.parsePhCatalogTotal({ result: { total: 9188 } }), 9188);
+  assert.equal(probe.parsePhCatalogTotal({ result: {} }), null);
+});
+
+test("catalog totals round-trip through catalog.sqlite separately from sale totals", (t) => {
+  const folder = tempFolder();
+  const db = catalogDb.openCatalog(folder);
+  t.after(() => {
+    close(db);
+    fs.rmSync(folder, { recursive: true, force: true });
+  });
+  catalogDb.saveProbeTotals(
+    db,
+    [{ region: "eu", count: 7371, source: "eu:sale" }],
+    "2026-12-25T00:00:00.000Z"
+  );
+  const saved = catalogDb.saveCatalogTotals(
+    db,
+    [
+      { region: "eu", count: 31866, source: "eu:fq_all" },
+      { region: "us", count: 35683, source: "us:algolia_all" },
+      { region: "hk", count: null, reason: "no count" },
+    ],
+    "2026-12-25T00:00:00.000Z"
+  );
+  assert.equal(saved, 2);
+  // Sale baseline must remain untouched by catalog writes.
+  assert.equal(catalogDb.getProbeTotals(db).eu.count, 7371);
+  assert.equal(catalogDb.getProbeTotals(db).us, undefined);
+  assert.equal(catalogDb.getCatalogTotals(db).eu.count, 31866);
+  assert.equal(catalogDb.getCatalogTotals(db).us.count, 35683);
+
+  catalogDb.appendCatalogHistory(
+    db,
+    [{ region: "eu", count: 31870, previous: 31866, source: "eu:fq_all" }],
+    "2026-12-26T00:00:00.000Z"
+  );
+  const history = catalogDb.getCatalogHistory(db);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].delta, 4);
+  // Sale history stays empty.
+  assert.deepEqual(catalogDb.getProbeHistory(db), []);
+});
+
 test("parseOnly splits the --only list", () => {
   assert.deepEqual(probe.parseOnly("EU, us ,as"), ["eu", "us", "as"]);
   assert.equal(probe.parseOnly(""), null);

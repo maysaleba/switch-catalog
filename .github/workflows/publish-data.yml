@@ -103,11 +103,24 @@ jobs:
           echo "Recent refreshes:"
           node refreshLog.js list --limit 10 || true
 
+      - name: Probe catalog counts (new games)
+        id: probe_catalog
+        if: ${{ inputs.probe_first }}
+        run: |
+          set -euo pipefail
+          node probeTotals.js --catalog --json > "$RUNNER_TEMP/probe-catalog.json"
+          cat "$RUNNER_TEMP/probe-catalog.json"
+          catalog_changed=$(jq -r '[.changed[].region] | join(",")' "$RUNNER_TEMP/probe-catalog.json")
+          echo "catalog_changed=$catalog_changed" >> "$GITHUB_OUTPUT"
+          echo "Recent catalog-count changes:"
+          node probeTotals.js --catalog --history --limit 10 || true
+
       - name: Decide whether to refresh
         id: gate
         env:
           PROBE_FIRST: ${{ inputs.probe_first }}
           CHANGED: ${{ steps.probe.outputs.changed }}
+          CATALOG_CHANGED: ${{ steps.probe_catalog.outputs.catalog_changed }}
         run: |
           if [ "$PROBE_FIRST" = "true" ]; then
             trigger=probe
@@ -118,11 +131,11 @@ jobs:
           if [ "$PROBE_FIRST" != "true" ]; then
             echo "probe_first=false; running price_group=$GROUP"
             echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ -n "$CHANGED" ]; then
-            echo "Sale counts changed: $CHANGED; running refresh for changed regions"
+          elif [ -n "$CHANGED" ] || [ -n "$CATALOG_CHANGED" ]; then
+            echo "Changes detected: sale=[$CHANGED] catalog=[$CATALOG_CHANGED]; running refresh"
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No sale-count changes; skipping refresh"
+            echo "No sale or catalog count changes; skipping refresh"
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -131,6 +144,7 @@ jobs:
         if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
         env:
           CHANGED: ${{ steps.probe.outputs.changed }}
+          CATALOG_CHANGED: ${{ steps.probe_catalog.outputs.catalog_changed }}
         run: |
           set -euo pipefail
           scraper_for() {
@@ -149,29 +163,56 @@ jobs:
               as|jp|hk) echo "asia" ;;
             esac
           }
+          is_catalog_changed() {
+            case ",$CATALOG_CHANGED," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+          }
           scrapers=""
           groups=""
-          IFS=',' read -ra regions <<< "$CHANGED"
-          for region in "${regions[@]}"; do
-            [ -n "$region" ] || continue
+          sale_scraped=""
+          catalog_scraped=""
+          region_list=""
+          for list in "$CHANGED" "$CATALOG_CHANGED"; do
+            IFS=',' read -ra regions <<< "$list"
+            for region in "${regions[@]}"; do
+              [ -n "$region" ] || continue
+              case " $region_list " in *" $region "*) ;; *) region_list="$region_list $region" ;; esac
+            done
+          done
+          for region in $region_list; do
             scraper=$(scraper_for "$region")
             group=$(group_for "$region")
             [ -n "$scraper" ] || continue
-            case " $scrapers " in *" $scraper "*) ;; *) scrapers="$scrapers $scraper" ;; esac
+            if is_catalog_changed "$region"; then
+              case "$scraper" in
+                fetchPh.js) entry="$scraper --all --include-all-languages" ;;
+                *) entry="$scraper --all" ;;
+              esac
+              case " $catalog_scraped " in *" $region "*) ;; *) catalog_scraped="$catalog_scraped $region" ;; esac
+            else
+              entry="$scraper"
+              case " $sale_scraped " in *" $region "*) ;; *) sale_scraped="$sale_scraped $region" ;; esac
+            fi
+            case ";$scrapers;" in *";$entry;"*) ;; *) scrapers="$scrapers;$entry" ;; esac
             case " $groups " in *" $group "*) ;; *) groups="$groups $group" ;; esac
           done
-          scrapers="${scrapers# }"
+          scrapers="${scrapers#;}"
           groups="${groups# }"
+          sale_scraped="${sale_scraped# }"
+          catalog_scraped="${catalog_scraped# }"
           test -n "$scrapers"
           echo "Affected scrapers: $scrapers"
           echo "Affected price groups: $groups"
+          echo "Sale-scraped regions: ${sale_scraped:-none}"
+          echo "Catalog-scraped regions: ${catalog_scraped:-none}"
           echo "RUN_SCRIPTS=$scrapers" >> "$GITHUB_ENV"
           echo "PRICE_GROUPS=$groups" >> "$GITHUB_ENV"
+          echo "SALE_SCRAPED=$sale_scraped" >> "$GITHUB_ENV"
+          echo "CATALOG_SCRAPED=$catalog_scraped" >> "$GITHUB_ENV"
           echo "scrapers=$scrapers" >> "$GITHUB_OUTPUT"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
       - name: Snapshot on-sale sets before scrape
-        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
+        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' && steps.probe.outputs.changed != '' }}
         env:
           CHANGED: ${{ steps.probe.outputs.changed }}
         run: |
@@ -188,13 +229,16 @@ jobs:
           set -uo pipefail
           pids=()
           run_region() {
-            local script="$1"
-            local log="fetch-${script}.log"
-            node "$script" >"$log" 2>&1 &
-            pids+=("$!:$script:$log")
+            local spec="$1"
+            local log="fetch-$(echo "$spec" | tr ' ' '_').log"
+            node $spec >"$log" 2>&1 &
+            pids+=("$!:$spec:$log")
           }
           if [ -n "${RUN_SCRIPTS:-}" ]; then
-            for script in $RUN_SCRIPTS; do run_region "$script"; done
+            IFS=';' read -ra script_specs <<< "$RUN_SCRIPTS"
+            for spec in "${script_specs[@]}"; do
+              [ -n "$spec" ] && run_region "$spec"
+            done
           else
             if [ "$GROUP" = all ] || [ "$GROUP" = eu ]; then run_region fetchEu.js; fi
             if [ "$GROUP" = all ] || [ "$GROUP" = us ]; then run_region fetchUs.js; fi
@@ -223,7 +267,7 @@ jobs:
         run: node mergeCatalog.js
 
       - name: Compute delta price scope
-        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' }}
+        if: ${{ inputs.probe_first && steps.gate.outputs.run == 'true' && steps.probe.outputs.changed != '' }}
         env:
           CHANGED: ${{ steps.probe.outputs.changed }}
         run: |
@@ -240,15 +284,24 @@ jobs:
       - name: Fetch regional prices
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
+        env:
+          PROBE_FIRST: ${{ inputs.probe_first }}
         run: |
+          set -euo pipefail
+          groups="${PRICE_GROUPS:-${GROUP:-all}}"
           if [ -n "${PRICE_SCOPE_FILE:-}" ]; then
             echo "Fetching prices for added on-sale titles only"
             node getPrices.js all --scope "$PRICE_SCOPE_FILE"
-          else
-            groups="${PRICE_GROUPS:-${GROUP:-all}}"
+          elif [ "$PROBE_FIRST" != "true" ] || [ -n "${SALE_SCRAPED:-}" ]; then
             for group in $groups; do
               echo "Fetching prices for group: $group"
               node getPrices.js "$group"
+            done
+          fi
+          if [ -n "${CATALOG_SCRAPED:-}" ]; then
+            for group in $groups; do
+              echo "Fetching missing prices for newly cataloged titles (group: $group)"
+              node getPrices.js "$group" --only-missing
             done
           fi
 
@@ -279,14 +332,18 @@ jobs:
         continue-on-error: true
         env:
           PROBE_FIRST: ${{ inputs.probe_first }}
-          CHANGED: ${{ steps.probe.outputs.changed }}
         run: |
           if [ "$PROBE_FIRST" = "true" ]; then
-            node probeTotals.js --only "$CHANGED"
-            if [ -z "${PRICE_SCOPE_FILE:-}" ]; then
-              case ",$CHANGED," in
-                *,eu,*) node priceScope.js remember --regions eu || true ;;
-              esac
+            if [ -n "${SALE_SCRAPED:-}" ]; then
+              node probeTotals.js --only "$SALE_SCRAPED"
+              if [ -z "${PRICE_SCOPE_FILE:-}" ]; then
+                case ",$SALE_SCRAPED," in
+                  *,eu,*) node priceScope.js remember --regions eu || true ;;
+                esac
+              fi
+            fi
+            if [ -n "${CATALOG_SCRAPED:-}" ]; then
+              node probeTotals.js --catalog --only "$CATALOG_SCRAPED"
             fi
             exit 0
           fi
@@ -314,11 +371,16 @@ jobs:
           REGION_GROUP: ${{ env.GROUP }}
           CHANGED: ${{ steps.probe.outputs.changed }}
         run: |
+          change_label="${CHANGED}"
+          if [ -n "${CATALOG_SCRAPED:-}" ]; then
+            change_label="${change_label:+$change_label,}catalog:${CATALOG_SCRAPED}"
+          fi
+          scraper_names=$(printf '%s' "${RUN_SCRIPTS:-}" | tr ';' ',' | sed 's/ --include-all-languages//g; s/ --all//g')
           node refreshLog.js add \
             --trigger "$TRIGGER" \
             --group "$REGION_GROUP" \
-            --changed "$CHANGED" \
-            --scrapers "${RUN_SCRIPTS:-}" \
+            --changed "$change_label" \
+            --scrapers "$scraper_names" \
             --groups "${PRICE_GROUPS:-}"
 
       - name: Back up state and retain seed plus seven recent snapshots

@@ -54,6 +54,8 @@ function euDescription(doc) {
 
 function mapDoc(doc) {
   const nsuid = euKey(doc) || "";
+  const hasDiscount =
+    typeof doc?.price_has_discount_b === "boolean" ? doc.price_has_discount_b : null;
 
   const platformName =
     Array.isArray(doc?.system_names_txt) && doc.system_names_txt.length > 0
@@ -96,22 +98,25 @@ function mapDoc(doc) {
       Array.isArray(doc?.product_code_txt) && doc.product_code_txt.length > 0
         ? doc.product_code_txt[0]
         : "",
+    eu_on_sale: hasDiscount,
   };
 }
 
-async function fetchEUGamesOnSale({ locale = "en", limit = 30000 } = {}) {
-  console.log("▶️ Starting EU games fetch...");
+async function fetchEUGamesOnSale({ locale = "en", limit = 50000, all = false } = {}) {
+  console.log(`▶️ Starting EU games fetch...${all ? " (all-catalog)" : ""}`);
   const base = `http://search.nintendo-europe.com/${locale}/select`;
   const pageSize = 1000;
   const rateDelayMs = 600;
   const baseParams = {
-    fq: "(type:GAME OR type:DLC) AND price_has_discount_b:* AND nsuid_txt:*",
+    fq: all
+      ? "(type:GAME OR type:DLC) AND nsuid_txt:*"
+      : "(type:GAME OR type:DLC) AND price_has_discount_b:* AND nsuid_txt:*",
     q: "*",
     sort: "sorting_title asc",
     wt: "json",
   };
 
-  const all = new Map();
+  const collected = new Map();
   let start = 0;
   let numFound = 0;
 
@@ -122,13 +127,13 @@ async function fetchEUGamesOnSale({ locale = "en", limit = 30000 } = {}) {
     numFound = data?.response?.numFound ?? numFound;
     for (const doc of docs) {
       const key = euKey(doc);
-      if (key && !all.has(key)) all.set(key, doc);
+      if (key && !collected.has(key)) collected.set(key, doc);
     }
     start += pageSize;
     await sleep(rateDelayMs);
-  } while (start < numFound && all.size < limit);
+  } while (start < numFound && collected.size < limit);
 
-  const unique = Array.from(all.values()).slice(0, limit).map(mapDoc);
+  const unique = Array.from(collected.values()).slice(0, limit).map(mapDoc);
   console.log(`▶️ Completed EU games fetch. Total unique: ${unique.length}`);
   return unique;
 }
@@ -170,6 +175,7 @@ function mergeEuRows(priorRows, fetchedRows, now) {
     merged.playerCount = pick(base.playerCount, merged.playerCount);
     merged.nsuid_eu = pick(base.nsuid_eu, merged.nsuid_eu);
     merged.productCode_eu = pick(base.productCode_eu, merged.productCode_eu);
+    if (base.eu_on_sale != null) merged.eu_on_sale = base.eu_on_sale;
 
     merged.active_in_base = fetchedById.has(id);
     merged.first_seen_at = merged.first_seen_at || prior.first_seen_at || now;
@@ -184,8 +190,8 @@ function mergeEuRows(priorRows, fetchedRows, now) {
   return { master, currentNsuids: new Set(fetchedById.keys()) };
 }
 
-async function run({ folder = ROOT, started = new Date().toISOString() } = {}) {
-  const fetched = await fetchEUGamesOnSale();
+async function run({ folder = ROOT, started = new Date().toISOString(), all = false } = {}) {
+  const fetched = await fetchEUGamesOnSale({ all });
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "eu");
@@ -206,7 +212,10 @@ async function run({ folder = ROOT, started = new Date().toISOString() } = {}) {
 
 if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
-  run({ folder: args.folder ? require("path").resolve(args.folder) : ROOT }).catch((error) => {
+  run({
+    folder: args.folder ? require("path").resolve(args.folder) : ROOT,
+    all: Boolean(args.all),
+  }).catch((error) => {
     console.error(error);
     process.exit(1);
   });

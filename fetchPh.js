@@ -49,7 +49,7 @@ function isOnSale(item) {
   return String(item?.sale_flg ?? "") === "1";
 }
 
-function mapItem(item, { includeAllLanguages = false } = {}) {
+function mapItem(item, { includeAllLanguages = false, all = false } = {}) {
   const language = item?.lang ?? item?.language ?? null;
   if (!includeAllLanguages && language != null && !hasEnglish(language)) return null;
 
@@ -80,7 +80,7 @@ function mapItem(item, { includeAllLanguages = false } = {}) {
     supportLanguage: hasEnglish(language) ? "en" : "",
     sale_flg: String(item?.sale_flg ?? ""),
     ph_on_sale: phOnSale,
-    active_in_base: phOnSale,
+    active_in_base: all ? true : phOnSale,
   };
 }
 
@@ -104,7 +104,7 @@ async function fetchPage(page) {
   }
 }
 
-async function fetchPHCatalog({ includeAllLanguages = false } = {}) {
+async function fetchPHCatalog({ includeAllLanguages = false, all = false } = {}) {
   const fetched = new Map();
   let page = 1;
   let received = 0;
@@ -126,7 +126,7 @@ async function fetchPHCatalog({ includeAllLanguages = false } = {}) {
         missingId++;
         continue;
       }
-      const mapped = mapItem(item, { includeAllLanguages });
+      const mapped = mapItem(item, { includeAllLanguages, all });
       if (!mapped) {
         filteredLanguage++;
         continue;
@@ -141,7 +141,7 @@ async function fetchPHCatalog({ includeAllLanguages = false } = {}) {
   return { fetched, received, missingId, filteredLanguage };
 }
 
-function mergePhRows(priorRows, fetched, now) {
+function mergePhRows(priorRows, fetched, now, { all = false } = {}) {
   const previousById = new Map(
     priorRows.filter((row) => row?.nsuid_as).map((row) => [String(row.nsuid_as), row])
   );
@@ -169,7 +169,7 @@ function mergePhRows(priorRows, fetched, now) {
     }
     delete merged.ph_price_checked_at;
 
-    merged.active_in_base = Boolean(fresh?.ph_on_sale);
+    merged.active_in_base = all ? (fresh ? true : old.active_in_base === true) : Boolean(fresh?.ph_on_sale);
     merged.first_seen_at = old.first_seen_at || now;
     merged.last_seen_at = fresh ? now : old.last_seen_at || now;
     merged.last_checked_at = fresh ? now : old.last_checked_at || now;
@@ -179,14 +179,15 @@ function mergePhRows(priorRows, fetched, now) {
   return { master: output, currentNsuids: new Set(fetched.keys()) };
 }
 
-async function run({ folder = ROOT, started = new Date().toISOString(), includeAllLanguages = false } = {}) {
+async function run({ folder = ROOT, started = new Date().toISOString(), includeAllLanguages = false, all = false } = {}) {
   const { fetched, received, missingId, filteredLanguage } = await fetchPHCatalog({
     includeAllLanguages,
+    all,
   });
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "as");
-    const { master, currentNsuids } = mergePhRows(prior, fetched, started);
+    const { master, currentNsuids } = mergePhRows(prior, fetched, started, { all });
     const result = catalogDb.saveRegionSnapshot(db, "as", master, {
       started,
       generated: started,
@@ -208,6 +209,7 @@ if (require.main === module) {
   run({
     folder: args.folder ? path.resolve(args.folder) : ROOT,
     includeAllLanguages: Boolean(args["include-all-languages"]),
+    all: Boolean(args.all),
   }).catch((error) => {
     console.error("Scrape failed:", error);
     process.exit(1);

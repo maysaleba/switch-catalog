@@ -77,6 +77,27 @@ ON CONFLICT(region, nsuid) DO UPDATE SET
 `;
 
 /**
+ * Explicit discount indicator supplied by a region fetcher, if any. Returns
+ * null when the row has no explicit flag so callers can fall back to
+ * `active_in_base` (legacy sale-scrape behaviour).
+ */
+function explicitOnSale(row) {
+  if (row?.ph_on_sale != null) return row.ph_on_sale === true;
+  if (row?.eu_on_sale != null) return row.eu_on_sale === true;
+  if (row?.us_on_sale != null) return row.us_on_sale === true;
+  if (row?.jp_on_sale != null) return row.jp_on_sale === true;
+  if (row?.price_has_discount != null) return row.price_has_discount === true;
+  if (row?.sale_flg != null) return String(row.sale_flg) === "1";
+  return null;
+}
+
+/** Whether a row is currently discounted, preferring explicit flags. */
+function resolveOnSale(row, activeInBase) {
+  const explicit = explicitOnSale(row);
+  return explicit != null ? explicit : activeInBase;
+}
+
+/**
  * Store a region's merged master listing and mark the rows present in the
  * latest fetch via `currentNsuids`. Mirrors the legacy MASTER/SNAPSHOT pair.
  */
@@ -107,12 +128,7 @@ function saveRegionSnapshot(db, region, rows, { started, generated = started, cu
       // The master record's flag is the source of truth for merging; the
       // current snapshot only records membership in the latest fetch.
       const activeInBase = row.active_in_base === true;
-      const onSale =
-        row.ph_on_sale != null
-          ? row.ph_on_sale === true
-          : row.sale_flg != null
-            ? String(row.sale_flg) === "1"
-            : activeInBase;
+      const onSale = resolveOnSale(row, activeInBase);
 
       const firstSeen = row.first_seen_at || old?.first_seen || started;
       const lastSeen = row.last_seen_at || old?.last_seen || started;
@@ -282,11 +298,10 @@ function clearCheckpoint(db, region) {
   db.prepare("DELETE FROM checkpoint WHERE region=?").run(region);
 }
 
-/** Last cheap-probe sale totals per region (baseline for probeTotals.js). */
-function getProbeTotals(db) {
-  const rows = db
-    .prepare("SELECT region, count, source, checked_at FROM probe_totals")
-    .all();
+// Internal shared helpers for the probe/catalog counter tables. The table
+// names are internal constants (never user input).
+function readTotals(db, table) {
+  const rows = db.prepare(`SELECT region, count, source, checked_at FROM ${table}`).all();
   const out = {};
   for (const row of rows) {
     out[row.region] = {
@@ -298,10 +313,9 @@ function getProbeTotals(db) {
   return out;
 }
 
-/** Store the probe totals that succeeded (entries with a numeric count). */
-function saveProbeTotals(db, entries, checkedAt = new Date().toISOString()) {
+function writeTotals(db, table, entries, checkedAt) {
   const stmt = db.prepare(
-    `INSERT INTO probe_totals(region, count, source, checked_at) VALUES (?,?,?,?)
+    `INSERT INTO ${table}(region, count, source, checked_at) VALUES (?,?,?,?)
      ON CONFLICT(region) DO UPDATE SET count=excluded.count, source=excluded.source,
        checked_at=excluded.checked_at`
   );
@@ -317,10 +331,9 @@ function saveProbeTotals(db, entries, checkedAt = new Date().toISOString()) {
   return tx(entries);
 }
 
-/** Append count transitions (only rows where the count actually changed). */
-function appendProbeHistory(db, entries, checkedAt = new Date().toISOString()) {
+function appendHistoryRows(db, table, entries, checkedAt) {
   const stmt = db.prepare(
-    `INSERT INTO probe_history(region, count, previous_count, source, checked_at) VALUES (?,?,?,?,?)
+    `INSERT INTO ${table}(region, count, previous_count, source, checked_at) VALUES (?,?,?,?,?)
      ON CONFLICT(region, checked_at) DO UPDATE SET count=excluded.count,
        previous_count=excluded.previous_count, source=excluded.source`
   );
@@ -336,18 +349,17 @@ function appendProbeHistory(db, entries, checkedAt = new Date().toISOString()) {
   return tx(entries);
 }
 
-/** Newest-first probe change history, optionally limited to one region. */
-function getProbeHistory(db, { region = null, limit = 50 } = {}) {
+function readHistory(db, table, { region = null, limit = 50 } = {}) {
   const rows = region
     ? db
         .prepare(
-          `SELECT region, count, previous_count, source, checked_at FROM probe_history
+          `SELECT region, count, previous_count, source, checked_at FROM ${table}
            WHERE region=? ORDER BY checked_at DESC LIMIT ?`
         )
         .all(region, limit)
     : db
         .prepare(
-          `SELECT region, count, previous_count, source, checked_at FROM probe_history
+          `SELECT region, count, previous_count, source, checked_at FROM ${table}
            ORDER BY checked_at DESC LIMIT ?`
         )
         .all(limit);
@@ -359,6 +371,46 @@ function getProbeHistory(db, { region = null, limit = 50 } = {}) {
     source: row.source || "",
     checkedAt: row.checked_at,
   }));
+}
+
+/** Last cheap-probe sale totals per region (baseline for probeTotals.js). */
+function getProbeTotals(db) {
+  return readTotals(db, "probe_totals");
+}
+
+/** Store the probe totals that succeeded (entries with a numeric count). */
+function saveProbeTotals(db, entries, checkedAt = new Date().toISOString()) {
+  return writeTotals(db, "probe_totals", entries, checkedAt);
+}
+
+/** Append count transitions (only rows where the count actually changed). */
+function appendProbeHistory(db, entries, checkedAt = new Date().toISOString()) {
+  return appendHistoryRows(db, "probe_history", entries, checkedAt);
+}
+
+/** Newest-first probe change history, optionally limited to one region. */
+function getProbeHistory(db, options = {}) {
+  return readHistory(db, "probe_history", options);
+}
+
+/** Last full-catalog totals per region (new-game probe baseline). */
+function getCatalogTotals(db) {
+  return readTotals(db, "catalog_totals");
+}
+
+/** Store the full-catalog totals that succeeded. */
+function saveCatalogTotals(db, entries, checkedAt = new Date().toISOString()) {
+  return writeTotals(db, "catalog_totals", entries, checkedAt);
+}
+
+/** Append full-catalog count transitions (new games/removals). */
+function appendCatalogHistory(db, entries, checkedAt = new Date().toISOString()) {
+  return appendHistoryRows(db, "catalog_history", entries, checkedAt);
+}
+
+/** Newest-first full-catalog change history, optionally limited to one region. */
+function getCatalogHistory(db, options = {}) {
+  return readHistory(db, "catalog_history", options);
 }
 
 /** Append one executed refresh (trigger, changed regions, scrapers, price groups). */
@@ -430,6 +482,8 @@ module.exports = {
   REGIONS,
   NSUID_FIELD,
   PRODUCT_CODE_FIELD,
+  explicitOnSale,
+  resolveOnSale,
   openCatalog,
   nsuidOf,
   productCodeOf,
@@ -448,6 +502,10 @@ module.exports = {
   saveProbeTotals,
   appendProbeHistory,
   getProbeHistory,
+  getCatalogTotals,
+  saveCatalogTotals,
+  appendCatalogHistory,
+  getCatalogHistory,
   appendRefreshLog,
   getRefreshLog,
   saveOnSaleSet,

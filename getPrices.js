@@ -194,6 +194,13 @@ function entryNsuids(entry) {
   return ids;
 }
 
+/** True when a cached regular price already exists for the country. */
+function hasKnownRegular(entry, country) {
+  const p = entry?.prices?.[country];
+  if (!p) return false;
+  return p.regular != null && String(p.regular).trim() !== "";
+}
+
 /** An entry is in scope when any of its regional NSUIDs matches the set. */
 function entryInScope(entry, scopeSet) {
   if (!scopeSet) return true;
@@ -203,18 +210,24 @@ function entryInScope(entry, scopeSet) {
   return false;
 }
 
-function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {}, scope = null } = {}) {
+function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {}, scope = null, onlyMissing = false } = {}) {
   const active = activeCountries(groupArg);
   const countryToIds = {};
   const countryToIdToIndexes = {};
   const scopeSet = normalizeScope(scope);
+  const scoped = Boolean(scopeSet);
   let skippedActiveKnownSales = 0;
   let skippedOutOfScope = 0;
+  let skippedExisting = 0;
 
   const upsert = (country, id, idx) => {
     if (!active.has(country)) return;
     if (saleStillActive(entries[idx], country, now)) {
       skippedActiveKnownSales++;
+      return;
+    }
+    if (onlyMissing && !scoped && hasKnownRegular(entries[idx], country)) {
+      skippedExisting++;
       return;
     }
     if (!countryToIds[country]) countryToIds[country] = new Set();
@@ -256,6 +269,9 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
     countryToIdsArr[country] = Array.from(set);
   }
   log(`⏭️ Skipped ${skippedActiveKnownSales} country-price checks because sale_end is still active`);
+  if (onlyMissing && !scoped) {
+    log(`⏭️ Skipped ${skippedExisting} country-price checks because a regular price already exists (--only-missing)`);
+  }
   if (scopeSet) {
     log(`⏭️ Skipped ${skippedOutOfScope} entries outside the delta price scope`);
   }
@@ -264,6 +280,7 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
     countryToIdToIndexes,
     skippedActiveKnownSales,
     skippedOutOfScope,
+    skippedExisting,
   };
 }
 
@@ -352,6 +369,8 @@ async function run({
   observedAt = new Date().toISOString(),
   fetchCountry = getPricesForCountry,
   scope = null,
+  onlyMissing = false,
+  keepPartial = false,
 } = {}) {
   activeCountries(groupArg); // validates the group before doing anything
   if (!fs.existsSync(entriesPath)) throw new Error(`Missing input file: ${entriesPath}`);
@@ -370,6 +389,7 @@ async function run({
       now,
       log: console.log,
       scope,
+      onlyMissing,
     });
     const countries = Object.keys(countryToIds).filter((c) => (countryToIds[c]?.length ?? 0) > 0);
     console.log(`Countries to fetch (${countries.length}): ${countries.join(", ") || "(none)"}`);
@@ -388,7 +408,12 @@ async function run({
     });
     await runPool(tasks, COUNTRY_POOL_SIZE);
     if (failedCountries.length > 0) {
-      throw new Error(`Price fetching failed for: ${failedCountries.join(", ")}`);
+      if (!keepPartial) {
+        throw new Error(`Price fetching failed for: ${failedCountries.join(", ")}`);
+      }
+      console.warn(
+        `⚠️  Keeping partial results; failed countries will stay on cached/absent prices: ${failedCountries.join(", ")}`
+      );
     }
 
     const priceCache = toPriceCache(entries);
@@ -397,14 +422,20 @@ async function run({
     console.log(
       `✅ prices.sqlite: ${priceCache.length} entries, ${rows} price rows, ${offers} offer observations`
     );
-    return { entries: entries.length, cacheEntries: priceCache.length, rows, offers };
+    return {
+      entries: entries.length,
+      cacheEntries: priceCache.length,
+      rows,
+      offers,
+      failedCountries,
+    };
   } finally {
     close(pricesDbConn);
   }
 }
 
 function parseArgs(argv) {
-  const args = { folder: ROOT, group: "all", entries: null, scope: null };
+  const args = { folder: ROOT, group: "all", entries: null, scope: null, onlyMissing: false, keepPartial: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -414,6 +445,8 @@ function parseArgs(argv) {
     else if (arg.startsWith("--entries=")) args.entries = arg.slice(10);
     else if (arg === "--scope") args.scope = argv[++i];
     else if (arg.startsWith("--scope=")) args.scope = arg.slice(8);
+    else if (arg === "--only-missing") args.onlyMissing = true;
+    else if (arg === "--keep-partial") args.keepPartial = true;
     else positional.push(arg);
   }
   if (positional[0]) args.group = positional[0];
@@ -430,6 +463,8 @@ if (require.main === module) {
     groupArg: args.group,
     entriesPath: path.resolve(args.entries || path.resolve(__dirname, "output/merged_enriched.json")),
     scope,
+    onlyMissing: args.onlyMissing,
+    keepPartial: args.keepPartial,
   }).catch((err) => {
     console.error(err);
     process.exit(1);
@@ -445,6 +480,7 @@ module.exports = {
   normalizeNsuid,
   normalizeScope,
   entryNsuids,
+  hasKnownRegular,
   entryInScope,
   mergePriceMaps,
   toPriceCache,

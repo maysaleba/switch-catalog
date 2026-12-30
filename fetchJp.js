@@ -33,6 +33,8 @@ const MAX_AUTH_REFRESH_RETRIES = 1;
 const LISTING_SRULE = "most-popular";
 const LISTING_PAGE_URL =
   "https://store-jp.nintendo.com/list/software?softType=TITLE&isSale=true&srule=most-popular&page=1";
+const LISTING_PAGE_URL_ALL =
+  "https://store-jp.nintendo.com/list/software?softType=TITLE&srule=most-popular&page=1";
 const API_URL_BASE =
   "https://store-jp.nintendo.com/mobify/proxy/api/custom/search/v1/organizations/f_ecom_bfgj_prd/search";
 
@@ -57,7 +59,7 @@ function dedupeByIdOrFallback(items) {
   return out;
 }
 
-function mapApiProduct(product) {
+function mapApiProduct(product, { all = false } = {}) {
   const nsuid = product?.variationMasterId || (product?.id ? `D${String(product.id)}` : "");
   const imageSquare = product?.imageUrl?.squareHeroBanner || "";
   const tags = Array.isArray(product?.displayTags)
@@ -80,14 +82,20 @@ function mapApiProduct(product) {
     dlcType: product?.softType && product.softType !== "TITLE" ? product.softType : "",
     playerCount: "",
     productCode_jp: null,
+    // The sale listing (`isSale=true`) only returns discounted titles, so every
+    // row it returns is on sale. The all-catalog listing carries no discount
+    // flag; leave it unknown (null) so merge keeps prior sale status.
+    jp_on_sale: all ? null : true,
   };
 }
 
-function buildApiUrl(pageNum) {
+function buildApiUrl(pageNum, { all = false } = {}) {
   const url = new URL(API_URL_BASE);
   url.searchParams.set("c_cgid", "software");
-  url.searchParams.set("c_prefn1", "isSale");
-  url.searchParams.set("c_prefv1", "true");
+  if (!all) {
+    url.searchParams.set("c_prefn1", "isSale");
+    url.searchParams.set("c_prefv1", "true");
+  }
   url.searchParams.set("c_softType", "TITLE");
   url.searchParams.set("c_srule", LISTING_SRULE);
   url.searchParams.set("c_page", String(pageNum - 1));
@@ -247,7 +255,7 @@ async function safeGetWithPage(context, url, retries = RETRIES) {
 }
 
 // ======================= Listing fetch =======================
-async function getFreshAuthorization(browser) {
+async function getFreshAuthorization(browser, { all = false } = {}) {
   const page = await browser.newPage({
     userAgent:
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
@@ -277,7 +285,7 @@ async function getFreshAuthorization(browser) {
         }
       });
     });
-    await page.goto(LISTING_PAGE_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+    await page.goto(all ? LISTING_PAGE_URL_ALL : LISTING_PAGE_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
     const authorization = await authPromise;
     console.log("[auth] captured fresh Authorization header");
     return authorization;
@@ -296,8 +304,8 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEO
   }
 }
 
-async function fetchListingPage(pageNum, authorization) {
-  const res = await fetchJsonWithTimeout(buildApiUrl(pageNum), {
+async function fetchListingPage(pageNum, authorization, { all = false } = {}) {
+  const res = await fetchJsonWithTimeout(buildApiUrl(pageNum, { all }), {
     method: "GET",
     headers: {
       accept: "application/json",
@@ -317,21 +325,21 @@ async function fetchListingPage(pageNum, authorization) {
   }
   const data = await res.json();
   const raw = Array.isArray(data?.resultProducts) ? data.resultProducts : [];
-  const mapped = dedupeByIdOrFallback(raw.map(mapApiProduct));
+  const mapped = dedupeByIdOrFallback(raw.map((item) => mapApiProduct(item, { all })));
   return { items: mapped, meta: extractPageMeta(data, pageNum) };
 }
 
-async function fetchListingPageWithAutoRefresh(pageNum, browser, authState) {
+async function fetchListingPageWithAutoRefresh(pageNum, browser, authState, { all = false } = {}) {
   let attempt = 0;
   while (true) {
     try {
-      return await fetchListingPage(pageNum, authState.authorization);
+      return await fetchListingPage(pageNum, authState.authorization, { all });
     } catch (error) {
       const message = String(error?.message || error);
       if (message.includes("AUTH_EXPIRED") && attempt < MAX_AUTH_REFRESH_RETRIES) {
         attempt++;
         console.warn(`[auth] token expired on page ${pageNum}, refreshing...`);
-        authState.authorization = await getFreshAuthorization(browser);
+        authState.authorization = await getFreshAuthorization(browser, { all });
         continue;
       }
       throw error;
@@ -339,7 +347,7 @@ async function fetchListingPageWithAutoRefresh(pageNum, browser, authState) {
   }
 }
 
-async function fetchJpSaleItems({ concurrency = 2 } = {}) {
+async function fetchJpSaleItems({ concurrency = 2, all = false } = {}) {
   const scraped = [];
   const seenBatch = new Set();
   let pageNum = 1;
@@ -348,7 +356,7 @@ async function fetchJpSaleItems({ concurrency = 2 } = {}) {
   const browser = await createBrowser();
   const authState = { authorization: null };
   try {
-    authState.authorization = await getFreshAuthorization(browser);
+    authState.authorization = await getFreshAuthorization(browser, { all });
     while (keepGoing) {
       const tasks = [];
       const batchEnd = discoveredLastPageNum
@@ -356,7 +364,7 @@ async function fetchJpSaleItems({ concurrency = 2 } = {}) {
         : pageNum + concurrency - 1;
       for (let pn = pageNum; pn <= batchEnd; pn++) {
         tasks.push(
-          fetchListingPageWithAutoRefresh(pn, browser, authState)
+          fetchListingPageWithAutoRefresh(pn, browser, authState, { all })
             .then((result) => ({ pn, ...result }))
             .catch((error) => {
               console.warn(`[warn] page ${pn} failed: ${error?.message || error}`);
@@ -442,6 +450,8 @@ function mergeJpRows(priorRows, fetchedRows, now) {
     merged.playerCount = pick(base.playerCount, merged.playerCount);
     merged.nsuid_jp = pick(base.nsuid_jp, merged.nsuid_jp) || pick(base.nsuid, merged.nsuid);
     merged.productCode_jp = pick(base.productCode_jp, merged.productCode_jp);
+    if (base.jp_on_sale != null) merged.jp_on_sale = base.jp_on_sale;
+    else if (merged.jp_on_sale == null && inBase.has(id)) merged.jp_on_sale = false;
     if (isNonEmpty(base.supportLanguage) && !merged.supportLanguage) {
       merged.supportLanguage = base.supportLanguage;
     }
@@ -459,6 +469,8 @@ function mergeJpRows(priorRows, fetchedRows, now) {
 function jpEnrichCandidates(working, force = false) {
   return working.filter((row) => {
     if (!row.active_in_base) return false;
+    // Skip rows explicitly known to be not on sale (all-catalog backfill rows).
+    if (row.jp_on_sale === false) return false;
     const nsuid = String(row.nsuid_jp || row.nsuid || "");
     if (!/^D/i.test(nsuid)) return false;
     if (!force && typeof row.productCode_jp === "string" && row.productCode_jp.trim() !== "") {
@@ -546,19 +558,27 @@ async function run({
   started = new Date().toISOString(),
   force = false,
   concurrency = CONCURRENCY_DEFAULT,
+  all = false,
+  enrich,
 } = {}) {
-  const { items } = await fetchJpSaleItems();
+  const doEnrich = enrich == null ? !all : enrich;
+  const { items } = await fetchJpSaleItems({ all });
   const db = catalogDb.openCatalog(folder);
   try {
     const prior = catalogDb.getRegionRecords(db, "jp");
     const { working, currentNsuids } = mergeJpRows(prior, items, started);
     console.log(`JP union=${working.length} active=${currentNsuids.size}`);
-    const stats = await enrichJpProducts(working, {
-      folder,
-      force,
-      concurrency,
-      onProgress: () => catalogDb.updateListingRecords(db, "jp", working),
-    });
+    let stats = { candidates: 0, processed: 0, updated: 0, skipped: 0, failed: 0 };
+    if (doEnrich) {
+      stats = await enrichJpProducts(working, {
+        folder,
+        force,
+        concurrency,
+        onProgress: () => catalogDb.updateListingRecords(db, "jp", working),
+      });
+    } else {
+      console.log("⏭️ Skipping JP product-code enrichment (all-catalog backfill; pass --enrich to force)");
+    }
     const result = catalogDb.saveRegionSnapshot(db, "jp", working, {
       started,
       generated: started,
@@ -580,6 +600,8 @@ if (require.main === module) {
     folder: args.folder ? path.resolve(args.folder) : ROOT,
     force: Boolean(args.force),
     concurrency: args.concurrency ? Number(args.concurrency) : CONCURRENCY_DEFAULT,
+    all: Boolean(args.all),
+    enrich: args.enrich ? true : undefined,
   }).catch((error) => {
     console.error(error);
     process.exit(1);

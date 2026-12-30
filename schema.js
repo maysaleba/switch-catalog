@@ -59,6 +59,23 @@ CREATE TABLE IF NOT EXISTS probe_history(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS probe_history_time ON probe_history(checked_at);
 
+CREATE TABLE IF NOT EXISTS catalog_totals(
+  region TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  source TEXT,
+  checked_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS catalog_history(
+  region TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  previous_count INTEGER NOT NULL,
+  source TEXT,
+  checked_at TEXT NOT NULL,
+  PRIMARY KEY(region, checked_at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS catalog_history_time ON catalog_history(checked_at);
+
 CREATE TABLE IF NOT EXISTS refresh_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   started TEXT NOT NULL,

@@ -384,3 +384,93 @@ test("HK merge keeps prior active_in_base sticky like the legacy append-only bas
   assert.equal(working.find((row) => row.nsuid_hk === "2").active_in_base, false);
   assert.equal(working.find((row) => row.nsuid_hk === "3").active_in_base, true);
 });
+
+// ---------------- Backfill modes and explicit on-sale flags ----------------
+const catalogDb = require("../catalogDb");
+
+test("EU mapping carries explicit discount flag", () => {
+  const onSale = eu.mapDoc({ nsuid_txt: ["70010000000001"], title: "A", price_has_discount_b: true });
+  const regular = eu.mapDoc({ nsuid_txt: ["70010000000002"], title: "B", price_has_discount_b: false });
+  assert.equal(onSale.eu_on_sale, true);
+  assert.equal(regular.eu_on_sale, false);
+});
+
+test("US hit mapping carries explicit discount flag", () => {
+  assert.equal(us.usHitOnSale({ price: { discounted: true } }), true);
+  assert.equal(us.usHitOnSale({ price: { discounted: false } }), false);
+  assert.equal(us.usHitOnSale({ deals: ["On sale"] }), true);
+  assert.equal(us.usHitOnSale({ topLevelFilters: ["Deals"] }), true);
+  assert.equal(us.usHitOnSale({}), false);
+  const row = us.mapUsHit({ nsuid: "1", title: "X", price: { discounted: false } });
+  assert.equal(row.us_on_sale, false);
+});
+
+test("PH all-catalog mapping activates non-sale rows while keeping sale flag", () => {
+  const item = ph.mapItem(
+    { nsuid: "70010000000003", title: "Regular Game", lang: ["en"], sale_flg: "0" },
+    { all: true }
+  );
+  assert.equal(item.active_in_base, true);
+  assert.equal(item.ph_on_sale, false);
+});
+
+test("JP all-catalog mapping leaves on-sale unknown; merge marks new rows not on sale and preserves prior status", () => {
+  const sale = jp.mapApiProduct({ variationMasterId: "D1", name: "Sale" });
+  const all = jp.mapApiProduct({ variationMasterId: "D2", name: "Regular" }, { all: true });
+  assert.equal(sale.jp_on_sale, true);
+  assert.equal(all.jp_on_sale, null);
+
+  const prior = [
+    { nsuid_jp: "D1", title: "Was On Sale", jp_on_sale: true, active_in_base: true },
+  ];
+  const fetched = [
+    { nsuid_jp: "D1", title: "Was On Sale", jp_on_sale: null },
+    { nsuid_jp: "D2", title: "New Regular", jp_on_sale: null },
+  ];
+  const { working } = jp.mergeJpRows(prior, fetched, "2026-01-01T00:00:00.000Z");
+  assert.equal(working.find((r) => r.nsuid_jp === "D1").jp_on_sale, true);
+  assert.equal(working.find((r) => r.nsuid_jp === "D2").jp_on_sale, false);
+  // Explicit not-on-sale new row must not be treated as discounted.
+  assert.equal(catalogDb.resolveOnSale(working.find((r) => r.nsuid_jp === "D2"), true), false);
+});
+
+test("catalog on-sale resolution prefers explicit discount flags over active_in_base", () => {
+  assert.equal(catalogDb.resolveOnSale({ eu_on_sale: false }, true), false);
+  assert.equal(catalogDb.resolveOnSale({ us_on_sale: false }, true), false);
+  assert.equal(catalogDb.resolveOnSale({ eu_on_sale: true }, false), true);
+  assert.equal(catalogDb.resolveOnSale({ ph_on_sale: false }, true), false);
+  assert.equal(catalogDb.resolveOnSale({ jp_on_sale: false }, true), false);
+  // Legacy rows without an explicit flag still fall back to active_in_base.
+  assert.equal(catalogDb.resolveOnSale({}, true), true);
+  assert.equal(catalogDb.resolveOnSale({}, false), false);
+});
+
+test("getPrices --only-missing skips countries with an existing regular price", () => {
+  const getPrices = require("../getPrices");
+  const entries = [
+    {
+      nsuid_us: "70010000000001",
+      active_in_base: true,
+      prices: { US: { regular: "59.99", sale: null, sale_end: null } },
+    },
+    {
+      nsuid_us: "70010000000002",
+      active_in_base: true,
+      prices: { US: { regular: null, sale: null, sale_end: null } },
+    },
+  ];
+  const result = getPrices.buildCountryBatches(entries, {
+    groupArg: "us",
+    onlyMissing: true,
+  });
+  assert.equal(result.skippedExisting, 1);
+  assert.deepEqual(result.countryToIds.US, ["70010000000002"]);
+  // Explicit scope overrides the skip so a sale delta can still refresh.
+  const scoped = getPrices.buildCountryBatches(entries, {
+    groupArg: "us",
+    onlyMissing: true,
+    scope: { nsuids: ["70010000000001"] },
+  });
+  assert.equal(scoped.skippedExisting, 0);
+  assert.deepEqual(scoped.countryToIds.US, ["70010000000001"]);
+});
