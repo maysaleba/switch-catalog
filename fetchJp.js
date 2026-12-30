@@ -28,6 +28,7 @@ const NAV_TIMEOUT_MS = 30000;
 const WAIT_AFTER_LOAD_MS = 1500;
 const DELAY_MS_BETWEEN_BATCHES = 500;
 const AUTH_CAPTURE_TIMEOUT_MS = 30000;
+const AUTH_CAPTURE_ATTEMPTS = 3;
 const REQUEST_TIMEOUT_MS = 45000;
 const MAX_AUTH_REFRESH_RETRIES = 1;
 const LISTING_SRULE = "most-popular";
@@ -258,7 +259,7 @@ async function safeGetWithPage(context, url, retries = RETRIES) {
 }
 
 // ======================= Listing fetch =======================
-async function getFreshAuthorization(browser, { all = false } = {}) {
+async function captureAuthorizationOnce(browser, { all = false } = {}) {
   const page = await browser.newPage({
     userAgent:
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
@@ -288,13 +289,41 @@ async function getFreshAuthorization(browser, { all = false } = {}) {
         }
       });
     });
-    await page.goto(all ? LISTING_PAGE_URL_ALL : LISTING_PAGE_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-    const authorization = await authPromise;
-    console.log("[auth] captured fresh Authorization header");
-    return authorization;
+    // The navigation can fail before the capture settles; keep the rejection
+    // from surfacing as an unhandled one while `await authPromise` reports it.
+    authPromise.catch(() => {});
+    await page.goto(all ? LISTING_PAGE_URL_ALL : LISTING_PAGE_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: NAV_TIMEOUT_MS,
+    });
+    return await authPromise;
   } finally {
     await page.close().catch(() => {});
   }
+}
+
+// One timed-out page load used to fail the whole scrape; retry with a fresh
+// page before giving up.
+async function getFreshAuthorization(browser, { all = false } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= AUTH_CAPTURE_ATTEMPTS; attempt++) {
+    try {
+      const authorization = await captureAuthorizationOnce(browser, { all });
+      console.log(
+        attempt === 1
+          ? "[auth] captured fresh Authorization header"
+          : `[auth] captured fresh Authorization header on attempt ${attempt}`
+      );
+      return authorization;
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `[auth] capture attempt ${attempt}/${AUTH_CAPTURE_ATTEMPTS} failed: ${error?.message || error}`
+      );
+      if (attempt < AUTH_CAPTURE_ATTEMPTS) await sleep(1500 * attempt);
+    }
+  }
+  throw lastError;
 }
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
