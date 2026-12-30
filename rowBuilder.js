@@ -341,7 +341,9 @@ function buildRowFromSource(g, {
   const SaleStarted = saleStarts.length
     ? dayjs(Math.max(...saleStarts)).utc().format("YYYY-MM-DD")
     : "";
-  const salePriceUS = activePrices.US?.sale ?? "";
+  const salePriceUS = onSale
+    ? activePrices.US?.sale ?? ""
+    : prices?.US?.regular ?? "";
   const PercentOff = onSale ? computeMaxPercentOffAcrossRegions(activePrices) : "";
   // Per-region regular prices for countries currently on sale, so the website
   // can strike each region's own regular price instead of one shared value.
@@ -356,14 +358,13 @@ function buildRowFromSource(g, {
   const Image = buildImageUrl(g);
   const MexPrice = buildMexPrice(g);
   const Screenshots = buildScreenshotUrls(g);
-  const regularPick = onSale ? pickRegular(prices) : { value: "", currency: "" };
+  const regularPick = pickRegular(prices);
   const metaSlug = normalizeForMetacritic(applySlugReplacements(rawSlug, replacements));
 
   // Region price display: the active sale price where the game is on sale,
   // otherwise the regular price (never a stale/expired sale price). Off-sale
-  // pages carry no price fields at all.
+  // pages keep the regular prices so the site can still rank the regions.
   const regionPrice = (country) => {
-    if (!onSale) return "";
     const p = prices?.[country];
     if (!p) return "";
     if (activePrices[country]) return p.sale ?? p.regular ?? "";

@@ -131,17 +131,17 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(row.description, "");
   assert.deepEqual(row.screenshots, []);
 
-  // The expired game keeps its metadata page with no price fields.
+  // The expired game keeps its metadata page with the regular price fields.
   const expired = rows.find((item) => item.Slug === "expired-game-switch");
   assert.ok(expired);
   assert.equal(expired.onSale, false);
   assert.equal(expired.Title, "Expired Game");
   assert.equal(expired.SaleStarted, rowBuilder.NO_SALE_START);
   assert.equal(expired.SaleEnds, "");
-  assert.equal(expired.SalePrice, "");
+  assert.equal(expired.SalePrice, "100");
   assert.equal(expired.PercentOff, "");
-  assert.equal(expired.Price, "");
-  assert.equal(expired.Currency, "");
+  assert.equal(expired.Price, "100");
+  assert.equal(expired.Currency, "USD");
   assert.equal(expired.CanadaPrice, "");
   assert.deepEqual(expired.RegularPrices, {});
 });
@@ -188,8 +188,9 @@ test("row builder requires latest scraper membership for an active sale", () => 
   // Still has a future sale_end date, but the US scraper no longer lists it.
   assert.equal(dropped.onSale, false);
   assert.equal(dropped.SaleStarted, rowBuilder.NO_SALE_START);
-  assert.equal(dropped.SalePrice, "");
-  assert.equal(dropped.Price, "");
+  // Off-sale rows carry the regular price instead of the stale discount.
+  assert.equal(dropped.SalePrice, "100");
+  assert.equal(dropped.Price, "100");
 });
 
 test("row builder computes SaleEnds only from membership-confirmed regions", () => {
