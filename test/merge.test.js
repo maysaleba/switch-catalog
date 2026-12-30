@@ -146,6 +146,55 @@ test("merge applies the manual EU match for the Switch 2 Edition NSUID", () => {
   assert.equal(games[0].nsuid_us, "70010000098624");
 });
 
+test("merge does not attach single Sword EU/JP/HK rows to the double pack", () => {
+  // The double pack reuses the single Sword product code (HACPALZAA) and NSUID
+  // prefix (7001) in every region, and only exists in US. Its strict_urlkeys
+  // entry keeps the product-code auto-match from pulling in the single-game
+  // EU/JP/HK rows.
+  const usRow = baseUs({
+    title: "Pokémon Sword and Pokémon Shield Double Pack Digital Version",
+    urlKey: "pokemon-sword-and-pokemon-shield-double-pack-digital-version-switch",
+    nsuid_us: "70010000026262",
+    productCode_us: "HACPALZAA",
+  });
+  const euRow = {
+    title: "Pokémon Sword",
+    urlKey: "pokemon-sword-switch",
+    platform: "Nintendo Switch",
+    nsuid_eu: "70010000004488",
+    productCode_eu: "HACPALZAA",
+    active_in_base: true,
+  };
+  const hkRow = {
+    title: "寶可夢 劍",
+    platform: "Nintendo Switch",
+    nsuid_hk: "70010000026110",
+    productCode_hk: "HACPALZAA",
+    active_in_base: true,
+  };
+  const jpRow = {
+    title: "ポケットモンスター ソード",
+    urlKey: "D70010000004497",
+    platform: "Nintendo Switch",
+    nsuid_jp: "D70010000004497",
+    productCode_jp: "HACPALZA",
+    active_in_base: true,
+  };
+  const { games } = merge.mergeCatalogs({
+    us: [usRow],
+    jp: [jpRow],
+    hk: [hkRow],
+    eu: [euRow],
+    as: [],
+  });
+  const bundle = games.find(
+    (row) => row.urlKey === "pokemon-sword-and-pokemon-shield-double-pack-digital-version-switch"
+  );
+  assert.equal(bundle.nsuid_eu, undefined);
+  assert.equal(bundle.nsuid_hk, undefined);
+  assert.equal(bundle.nsuid_jp, undefined);
+});
+
 test("merge appends EU fallback base rows and matches leftovers into them", () => {
   const euRow = {
     title: "Euro Only",

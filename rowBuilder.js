@@ -49,6 +49,11 @@ const PRICE_EXCLUSIONS = {
   "super-meat-boy-forever-switch": ["CO"],
   "assassins-creed-anniversary-edition-mega-bundle-switch": ["AR"],
   "digimon-story-time-stranger-ultimate-edition-switch": ["HK"],
+  // US-only double pack reuses the single Pokémon Sword product code / NSUID
+  // prefix, so the single-game EU/JP/HK rows must never contribute prices.
+  "pokemon-sword-and-pokemon-shield-double-pack-digital-version-switch": [
+    "AU", "NZ", "NO", "PL", "CH", "JP", "HK",
+  ],
 };
 
 function getEntryKey(e) {
