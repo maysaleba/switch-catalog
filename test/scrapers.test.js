@@ -486,3 +486,40 @@ test("getPrices --only-missing skips countries with an existing regular price", 
   assert.equal(scoped.skippedExisting, 0);
   assert.deepEqual(scoped.countryToIds.US, ["70010000000001"]);
 });
+
+test("getPrices is cache-first by default and refreshes on-sale or with --refresh-all", () => {
+  const getPrices = require("../getPrices");
+  const entries = [
+    {
+      nsuid_us: "70010000000001",
+      active_in_base: true,
+      prices: { US: { regular: "59.99", sale: null, sale_end: null } },
+    },
+    {
+      nsuid_us: "70010000000002",
+      active_in_base: true,
+      prices: { US: { regular: null, sale: null, sale_end: null } },
+    },
+    { nsuid_us: "70010000000003", active_in_base: true, prices: {} },
+  ];
+  // Default: cached rows (including null-regular ones) are skipped; the
+  // uncached title is still fetched.
+  const cached = getPrices.buildCountryBatches(entries, { groupArg: "us" });
+  assert.equal(cached.skippedExisting, 2);
+  assert.deepEqual(cached.countryToIds.US, ["70010000000003"]);
+
+  // A title the latest scraper marked on sale is refreshed even when cached.
+  const onSale = getPrices.buildCountryBatches(entries, {
+    groupArg: "us",
+    membership: { us: new Set(["70010000000001"]) },
+  });
+  assert.deepEqual(onSale.countryToIds.US.sort(), ["70010000000001", "70010000000003"]);
+
+  // --refresh-all ignores the cache and fetches everything.
+  const refreshAll = getPrices.buildCountryBatches(entries, {
+    groupArg: "us",
+    refreshAll: true,
+  });
+  assert.equal(refreshAll.skippedExisting, 0);
+  assert.equal(refreshAll.countryToIds.US.length, 3);
+});

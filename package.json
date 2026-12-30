@@ -20,6 +20,7 @@
     "merge": "node mergeCatalog.js",
     "prices": "node getPrices.js",
     "prices:missing": "node getPrices.js all --only-missing",
+    "prices:refresh": "node getPrices.js all --refresh-all",
     "lowest": "node trackLowest.js",
     "reference": "node importReference.js",
     "popularity": "node popularity.js",

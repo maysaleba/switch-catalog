@@ -8,10 +8,12 @@
 
 const fs = require("fs");
 const path = require("path");
-const { ROOT, close } = require("./db");
+const { ROOT, FILES, close } = require("./db");
 const pricesDb = require("./pricesDb");
 const { entryKey } = require("./slug");
 const { sleep } = require("./scrapeUtils");
+const catalogDb = require("./catalogDb");
+const { COUNTRY_REGION, regionOnSale } = require("./rowBuilder");
 
 const PRICE_GET_URL = "https://api.ec.nintendo.com/v1/price";
 const PRICE_LIST_LIMIT = 50;
@@ -201,6 +203,28 @@ function hasKnownRegular(entry, country) {
   return p.regular != null && String(p.regular).trim() !== "";
 }
 
+/**
+ * True when a cached price row exists for the country. Rows are stored for
+ * every checked NSUID, including ones with a null regular price (not sold in
+ * that country), so an existing row means the country was already answered.
+ */
+function hasCachedPrice(entry, country) {
+  const p = entry?.prices?.[country];
+  return Boolean(p && typeof p === "object");
+}
+
+/** Latest on-sale membership per region from catalog.sqlite (null when absent). */
+function loadMembership(folder) {
+  const catalogFile = path.join(folder, FILES.catalog);
+  if (!fs.existsSync(catalogFile)) return null;
+  const db = catalogDb.openCatalog(folder);
+  try {
+    return catalogDb.getLatestMembership(db);
+  } finally {
+    close(db);
+  }
+}
+
 /** An entry is in scope when any of its regional NSUIDs matches the set. */
 function entryInScope(entry, scopeSet) {
   if (!scopeSet) return true;
@@ -210,7 +234,15 @@ function entryInScope(entry, scopeSet) {
   return false;
 }
 
-function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log = () => {}, scope = null, onlyMissing = false } = {}) {
+function buildCountryBatches(entries, {
+  groupArg = "all",
+  now = Date.now(),
+  log = () => {},
+  scope = null,
+  onlyMissing = false,
+  refreshAll = false,
+  membership = null,
+} = {}) {
   const active = activeCountries(groupArg);
   const countryToIds = {};
   const countryToIdToIndexes = {};
@@ -220,13 +252,25 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
   let skippedOutOfScope = 0;
   let skippedExisting = 0;
 
+  // Cache-first: by default fetch a country only when it has no cached price
+  // row yet, or the title is currently on sale (so sale prices stay fresh).
+  // --only-missing narrows this to rows with no regular price (missing/null),
+  // skipping the on-sale refresh; --refresh-all disables the cache short-cut.
+  const cacheIsSufficient = (entry, country) => {
+    if (onlyMissing) return hasKnownRegular(entry, country);
+    if (!hasCachedPrice(entry, country)) return false;
+    const region = COUNTRY_REGION[country];
+    if (!region) return true;
+    return regionOnSale(entry, region, membership) !== true;
+  };
+
   const upsert = (country, id, idx) => {
     if (!active.has(country)) return;
     if (saleStillActive(entries[idx], country, now)) {
       skippedActiveKnownSales++;
       return;
     }
-    if (onlyMissing && !scoped && hasKnownRegular(entries[idx], country)) {
+    if (!scoped && !refreshAll && cacheIsSufficient(entries[idx], country)) {
       skippedExisting++;
       return;
     }
@@ -269,8 +313,8 @@ function buildCountryBatches(entries, { groupArg = "all", now = Date.now(), log 
     countryToIdsArr[country] = Array.from(set);
   }
   log(`⏭️ Skipped ${skippedActiveKnownSales} country-price checks because sale_end is still active`);
-  if (onlyMissing && !scoped) {
-    log(`⏭️ Skipped ${skippedExisting} country-price checks because a regular price already exists (--only-missing)`);
+  if (skippedExisting > 0) {
+    log(`⏭️ Skipped ${skippedExisting} country-price checks because a cached price already exists`);
   }
   if (scopeSet) {
     log(`⏭️ Skipped ${skippedOutOfScope} entries outside the delta price scope`);
@@ -371,6 +415,8 @@ async function run({
   scope = null,
   onlyMissing = false,
   keepPartial = false,
+  refreshAll = false,
+  membership = undefined,
 } = {}) {
   activeCountries(groupArg); // validates the group before doing anything
   if (!fs.existsSync(entriesPath)) throw new Error(`Missing input file: ${entriesPath}`);
@@ -384,12 +430,15 @@ async function run({
     const copied = hydratePreviousPrices(entries, previous);
     console.log(`♻️ Reused previous prices for ${copied}/${entries.length} entries`);
 
+    const resolvedMembership = membership === undefined ? loadMembership(folder) : membership;
     const { countryToIds, countryToIdToIndexes } = buildCountryBatches(entries, {
       groupArg,
       now,
       log: console.log,
       scope,
       onlyMissing,
+      refreshAll,
+      membership: resolvedMembership,
     });
     const countries = Object.keys(countryToIds).filter((c) => (countryToIds[c]?.length ?? 0) > 0);
     console.log(`Countries to fetch (${countries.length}): ${countries.join(", ") || "(none)"}`);
@@ -435,7 +484,7 @@ async function run({
 }
 
 function parseArgs(argv) {
-  const args = { folder: ROOT, group: "all", entries: null, scope: null, onlyMissing: false, keepPartial: false };
+  const args = { folder: ROOT, group: "all", entries: null, scope: null, onlyMissing: false, keepPartial: false, refreshAll: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -447,6 +496,7 @@ function parseArgs(argv) {
     else if (arg.startsWith("--scope=")) args.scope = arg.slice(8);
     else if (arg === "--only-missing") args.onlyMissing = true;
     else if (arg === "--keep-partial") args.keepPartial = true;
+    else if (arg === "--refresh-all") args.refreshAll = true;
     else positional.push(arg);
   }
   if (positional[0]) args.group = positional[0];
@@ -465,6 +515,7 @@ if (require.main === module) {
     scope,
     onlyMissing: args.onlyMissing,
     keepPartial: args.keepPartial,
+    refreshAll: args.refreshAll,
   }).catch((err) => {
     console.error(err);
     process.exit(1);
@@ -481,6 +532,8 @@ module.exports = {
   normalizeScope,
   entryNsuids,
   hasKnownRegular,
+  hasCachedPrice,
+  loadMembership,
   entryInScope,
   mergePriceMaps,
   toPriceCache,

@@ -17,6 +17,10 @@ on:
         description: 'Comma-separated slug keys whose cached prices should be cleared before fetching'
         type: string
         default: ''
+      refresh_prices:
+        description: 'Re-fetch prices for every title instead of using cached values (default: cache-first, only missing/on-sale are fetched)'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -285,25 +289,24 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
         env:
-          PROBE_FIRST: ${{ inputs.probe_first }}
+          REFRESH_PRICES: ${{ inputs.refresh_prices }}
         run: |
           set -euo pipefail
           groups="${PRICE_GROUPS:-${GROUP:-all}}"
           if [ -n "${PRICE_SCOPE_FILE:-}" ]; then
             echo "Fetching prices for added on-sale titles only"
             node getPrices.js all --scope "$PRICE_SCOPE_FILE"
-          elif [ "$PROBE_FIRST" != "true" ] || [ -n "${SALE_SCRAPED:-}" ]; then
-            for group in $groups; do
-              echo "Fetching prices for group: $group"
+            exit 0
+          fi
+          for group in $groups; do
+            if [ "$REFRESH_PRICES" = "true" ]; then
+              echo "Refreshing all prices for group: $group"
+              node getPrices.js "$group" --refresh-all
+            else
+              echo "Fetching prices for group: $group (cache-first: missing + on-sale)"
               node getPrices.js "$group"
-            done
-          fi
-          if [ -n "${CATALOG_SCRAPED:-}" ]; then
-            for group in $groups; do
-              echo "Fetching missing prices for newly cataloged titles (group: $group)"
-              node getPrices.js "$group" --only-missing
-            done
-          fi
+            fi
+          done
 
       - name: Track lowest prices
         if: ${{ steps.gate.outputs.run == 'true' }}
