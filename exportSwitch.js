@@ -334,9 +334,27 @@ function exportData(source, destination, { bucketCount = BUCKETS, firstCount = F
   // The deal lists (catalog.json.gz, chunks, home summary) stay deals-only so
   // browsing never pays for off-sale cards. catalog-all.json.gz additionally
   // carries every off-sale card so website search can find games that are not
-  // on sale. Screenshots, descriptions, and the onSale flag are bucket-only so
+  // on sale. Detail-only fields (screenshots, description, Metacritic URL,
+  // store URL, and legacy fields no list component reads) are bucket-only so
   // list payloads stay small.
-  const stripListCard = ({ screenshots, description, onSale, ...card }) => card;
+  const LIST_DROP_FIELDS = new Set([
+    "screenshots",
+    "description",
+    "onSale",
+    "MexPrice",
+    "OpenCriticURL",
+    "NumberofPlayers",
+    "Trailer",
+    "URL",
+  ]);
+  const stripListCard = (card) => {
+    const out = {};
+    for (const [key, value] of Object.entries(card)) {
+      if (LIST_DROP_FIELDS.has(key)) continue;
+      out[key] = value;
+    }
+    return out;
+  };
   const onSaleCards = sorted.filter(isOnSaleCard);
   const listCards = onSaleCards.map(stripListCard);
   // Off-sale cards without any price data (delisted titles, unpriced DLC) are
