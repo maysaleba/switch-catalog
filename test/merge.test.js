@@ -499,6 +499,33 @@ test("merge FireRed English listing and drop other language variants", () => {
   assert.equal(games[0].url, "/us/store/products/pokemon-firered-version-switch/");
 });
 
+test("merge drops the excluded Riders Republic Switch 2 listing", () => {
+  const { games } = merge.mergeCatalogs({
+    us: [
+      {
+        title: "Riders Republic",
+        urlKey: "riders-republic-switch-2",
+        platform: "Nintendo Switch 2",
+        nsuid_us: "70010000122503",
+        active_in_base: true,
+      },
+      {
+        title: "Other Game",
+        urlKey: "other-game-switch",
+        platform: "Nintendo Switch",
+        nsuid_us: "70010000000001",
+        active_in_base: true,
+      },
+    ],
+    jp: [],
+    hk: [],
+    eu: [],
+    as: [],
+  });
+
+  assert.deepEqual(games.map((g) => g.urlKey), ["other-game-switch"]);
+});
+
 test("merge LeafGreen English listing and drop other language variants", () => {
   const usEnglish = {
     title: "(English) Pokémon LeafGreen Version",

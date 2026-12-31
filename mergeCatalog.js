@@ -20,6 +20,9 @@ const STRICT_URLKEY_FILE = path.resolve(__dirname, "strict_urlkeys.txt");
 
 // Exclude unwanted FireRed and LeafGreen language variants from merging
 const EXCLUDED_MERGE_SLUGS = new Set([
+  // Delisted in PH: the price API answers sales_status "not_found" with
+  // regular_price 0, which otherwise shows the game as free.
+  "riders-republic-switch-2",
   "spanish-pokemon-firered-version-switch",
   "french-pokemon-firered-version-switch",
   "pokemon-versione-rosso-fuoco-switch",

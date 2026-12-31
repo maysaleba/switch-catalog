@@ -440,7 +440,37 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
     sale_currency: "USD",
     sale_start: "2026-12-01T00:00:00Z",
     sale_end: "2026-12-31T00:00:00Z",
+    sales_status: null,
   });
+
+  // Non-onsale responses carry a placeholder 0 regular price; never store it.
+  for (const status of ["not_found", "sales_termination"]) {
+    assert.deepEqual(
+      getPrices.formatPriceRow({
+        title_id: "2",
+        sales_status: status,
+        regular_price: { raw_value: "0", currency: "PHP" },
+      }),
+      {
+        regular: null,
+        regular_currency: null,
+        sale: null,
+        sale_currency: null,
+        sale_start: null,
+        sale_end: null,
+        sales_status: status,
+      }
+    );
+  }
+  // A genuine free title is sold ("onsale") at 0 and keeps its zero price.
+  assert.equal(
+    getPrices.formatPriceRow({
+      title_id: "3",
+      sales_status: "onsale",
+      regular_price: { raw_value: "0", currency: "USD" },
+    }).regular,
+    "0"
+  );
   const applied = getPrices.mergeBack(entries, "MX", [apiRow], { MX: { "1": [0] } });
   assert.equal(applied, 1);
   assert.equal(entries[0].prices.MX.sale, "5");
@@ -448,6 +478,31 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
   const cache = getPrices.toPriceCache(entries);
   assert.equal(cache.length, 1);
   assert.equal(cache[0].key, "a-switch");
+});
+
+test("unverified zero-price cache rows are re-checked once", () => {
+  const now = Date.parse("2026-06-01T00:00:00Z");
+  const entry = (us) => ({
+    key: "zero-switch",
+    urlKey: "zero-switch",
+    active_in_base: true,
+    nsuid_us: "1",
+    prices: { US: us },
+  });
+  const legacy = entry({ regular: "0", regular_currency: "USD", sale: null });
+  assert.equal(getPrices.isUnverifiedZeroPrice(legacy, "US"), true);
+  const { countryToIds } = getPrices.buildCountryBatches([legacy], { groupArg: "us", now });
+  assert.deepEqual(countryToIds.US, ["1"]);
+
+  const confirmed = entry({
+    regular: "0",
+    regular_currency: "USD",
+    sale: null,
+    sales_status: "onsale",
+  });
+  assert.equal(getPrices.isUnverifiedZeroPrice(confirmed, "US"), false);
+  const { countryToIds: skipped } = getPrices.buildCountryBatches([confirmed], { groupArg: "us", now });
+  assert.deepEqual(skipped.US ?? [], []);
 });
 
 test("getPrices run writes cache and offers using an injected fetcher", async (t) => {

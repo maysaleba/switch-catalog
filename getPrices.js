@@ -107,9 +107,24 @@ function hydratePreviousPrices(entries, previous) {
 
 /** Normalize API row */
 function formatPriceRow(row) {
+  const status = row?.sales_status || null;
   const reg = row?.regular_price || {};
   const disc = row?.discount_price || {};
   const pickRaw = (p) => (p ? p.raw_value ?? null : null);
+  // `not_found` and `sales_termination` responses still carry a placeholder
+  // regular_price of 0; only "onsale" rows have a real price, so delisted
+  // titles never get stored as free.
+  if (status && status !== "onsale") {
+    return {
+      regular: null,
+      regular_currency: null,
+      sale: null,
+      sale_currency: null,
+      sale_start: null,
+      sale_end: null,
+      sales_status: status,
+    };
+  }
   return {
     regular: pickRaw(reg),
     regular_currency: reg.currency || null,
@@ -117,6 +132,7 @@ function formatPriceRow(row) {
     sale_currency: disc.currency || null,
     sale_start: disc.start_datetime || null,
     sale_end: disc.end_datetime || null,
+    sales_status: status,
   };
 }
 
@@ -221,6 +237,20 @@ function hasAnyPrice(entry, country) {
   return present(p.regular) || present(p.sale);
 }
 
+/**
+ * A cached regular price of 0 without a confirmed "onsale" status predates the
+ * non-onsale placeholder fix; re-check it so real free games get confirmed and
+ * delisted titles are cleared.
+ */
+function isUnverifiedZeroPrice(entry, country) {
+  const p = entry?.prices?.[country];
+  if (!p || typeof p !== "object") return false;
+  if (p.sale != null && String(p.sale).trim() !== "") return false;
+  if (p.regular == null || String(p.regular).trim() === "") return false;
+  if (Number(p.regular) !== 0) return false;
+  return p.sales_status !== "onsale";
+}
+
 /** Latest on-sale membership per region from catalog.sqlite (null when absent). */
 function loadMembership(folder) {
   const catalogFile = path.join(folder, FILES.catalog);
@@ -269,6 +299,7 @@ function buildCountryBatches(entries, {
   const cacheIsSufficient = (entry, country) => {
     if (onlyMissing) return hasKnownRegular(entry, country);
     if (!hasCachedPrice(entry, country)) return false;
+    if (isUnverifiedZeroPrice(entry, country)) return false;
     if (!hasAnyPrice(entry, country)) return true;
     const region = COUNTRY_REGION[country];
     if (!region) return true;
@@ -545,6 +576,7 @@ module.exports = {
   hasKnownRegular,
   hasCachedPrice,
   hasAnyPrice,
+  isUnverifiedZeroPrice,
   loadMembership,
   entryInScope,
   mergePriceMaps,

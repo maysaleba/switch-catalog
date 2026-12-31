@@ -1,16 +1,18 @@
 "use strict";
 
-const { open } = require("./db");
+const { open, ensureColumn } = require("./db");
 const { PRICES } = require("./schema");
 const { entryKey } = require("./slug");
 
 function openPrices(folder) {
-  return open("prices", PRICES, folder);
+  const db = open("prices", PRICES, folder);
+  ensureColumn(db, "prices", "sales_status", "TEXT");
+  return db;
 }
 
 function priceFromRow(row) {
   // Legacy price objects always carry all six keys, using null for absent values.
-  return {
+  const price = {
     regular: row.regular,
     regular_currency: row.regular_currency,
     sale: row.sale,
@@ -18,6 +20,8 @@ function priceFromRow(row) {
     sale_start: row.sale_start,
     sale_end: row.sale_end,
   };
+  if (row.sales_status != null) price.sales_status = row.sales_status;
+  return price;
 }
 
 /** Reconstruct the legacy `[{key, prices}]` cache shape. */
@@ -44,9 +48,9 @@ function replacePrices(db, entries, checkedAt = new Date().toISOString()) {
   const list = toEntries(entries);
   const insert = db.prepare(
     `INSERT INTO prices(key, country, regular, regular_currency, sale, sale_currency,
-       sale_start, sale_end, checked_at)
+       sale_start, sale_end, sales_status, checked_at)
      VALUES (@key, @country, @regular, @regular_currency, @sale, @sale_currency,
-       @sale_start, @sale_end, @checked_at)`
+       @sale_start, @sale_end, @sales_status, @checked_at)`
   );
   const run = db.transaction(() => {
     db.prepare("DELETE FROM prices").run();
@@ -65,6 +69,7 @@ function replacePrices(db, entries, checkedAt = new Date().toISOString()) {
           sale_currency: raw.sale_currency != null ? String(raw.sale_currency) : null,
           sale_start: raw.sale_start != null ? String(raw.sale_start) : null,
           sale_end: raw.sale_end != null ? String(raw.sale_end) : null,
+          sales_status: raw.sales_status != null ? String(raw.sales_status) : null,
           checked_at: checkedAt,
         });
         rows += 1;
