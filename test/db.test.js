@@ -91,6 +91,37 @@ test("partial runs keep the previous run as the membership baseline", (t) => {
   );
 });
 
+test("partial runs keep the rows they re-fetch in the membership", (t) => {
+  const folder = tempFolder();
+  const db = catalogDb.openCatalog(folder);
+  cleanup(t, folder, db);
+  const started = "2026-01-02T00:00:00.000Z";
+  catalogDb.saveRegionSnapshot(
+    db,
+    "us",
+    [
+      { nsuid_us: "1", title: "On Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "2", title: "Second Sale", active_in_base: true, us_on_sale: true },
+    ],
+    { started, currentNsuids: new Set(["1", "2"]) }
+  );
+
+  // Newest-pages delta run: the newest pages also return titles the previous
+  // full run already listed, so those rows move to the partial run id. They
+  // were re-checked as on sale and must stay in the gate.
+  catalogDb.saveRegionSnapshot(
+    db,
+    "us",
+    [
+      { nsuid_us: "1", title: "On Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "2", title: "Second Sale", active_in_base: true, us_on_sale: true },
+      { nsuid_us: "3", title: "Ended Sale", active_in_base: true, us_on_sale: false },
+    ],
+    { started: "2026-01-03T00:00:00.000Z", currentNsuids: new Set(["1", "3"]), partial: true }
+  );
+  assert.deepEqual([...catalogDb.getLatestMembership(db).us].sort(), ["1", "2"]);
+});
+
 test("games archive prefers active duplicate, tracks identifiers, and fills gaps", (t) => {
   const folder = tempFolder();
   const db = gamesDb.openGames(folder);

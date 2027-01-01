@@ -217,10 +217,16 @@ function normalizeMembershipNsuid(region, value) {
 }
 
 /**
- * NSUIDs the latest completed scraper run determined to be on sale per region
+ * NSUIDs the latest scraper runs determined to be on sale per region
  * (`last_run_id` membership with `on_sale = 1`). The website build uses this
  * instead of cached `sale_end` dates so a game stops showing prices as soon as
  * the scraper no longer lists it, even if the announced date has not passed.
+ *
+ * Membership starts at the latest complete run but also counts rows whose
+ * `last_run_id` points at a newer partial (newest-pages) run: such a run
+ * re-checks those rows' on-sale flag, and they are exactly the recently
+ * released titles. Comparing `last_run_id` for equality with the complete run
+ * alone dropped them from the gate until the next full scrape.
  */
 function getLatestMembership(db) {
   const membership = {};
@@ -228,7 +234,7 @@ function getLatestMembership(db) {
     const latest = latestCompleteRun(db, region);
     if (!latest) continue;
     const rows = db
-      .prepare("SELECT nsuid FROM listings WHERE region=? AND last_run_id=? AND on_sale=1")
+      .prepare("SELECT nsuid FROM listings WHERE region=? AND last_run_id>=? AND on_sale=1")
       .all(region, latest.id);
     if (!rows.length) continue;
     membership[region] = new Set(

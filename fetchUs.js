@@ -24,6 +24,26 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36";
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: CONFIG.concurrency * 2 });
 
+// Algolia search returns at most 1,000 hits per query, so the sale sweep shards
+// the title index by query prefix. A prefix whose `nbHits` exceeds that cap is
+// split into its next-letter children; without the split the sweep silently
+// keeps only the first 1,000 matches of that letter (measured ~7% of live US
+// deals missed when only single letters were queried).
+const US_SALE_PREFIX_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split("");
+const US_SALE_MAX_PREFIX_DEPTH = 3;
+const US_SALE_HITS_PER_PAGE = 1000;
+const US_SALE_CONCURRENCY = 8;
+
+/** Prefixes to query next: [] when the prefix fits in one response (or is deep enough). */
+function nextUsSalePrefixes(prefix, nbHits, {
+  maxDepth = US_SALE_MAX_PREFIX_DEPTH,
+  chars = US_SALE_PREFIX_CHARS,
+} = {}) {
+  if (!(nbHits > US_SALE_HITS_PER_PAGE)) return [];
+  if (String(prefix).length >= maxDepth) return [];
+  return chars.map((char) => `${prefix}${char}`);
+}
+
 // ---------- US listing fetch (Algolia) ----------
 function isGenericUrlKey(urlKey, url) {
   if (!urlKey && !url) return true;
@@ -127,6 +147,7 @@ function mapUsHit(h) {
 
 // ---------- US all-catalog enumeration (facet-partitioned) ----------
 const US_ALL_FILTERS = '(corePlatforms:"Nintendo Switch" OR corePlatforms:"Nintendo Switch 2")';
+const US_SALE_FILTERS = `${US_ALL_FILTERS} AND (topLevelFilters:"Deals")`;
 const US_ALL_FACETS = [
   "priceRange",
   "platform",
@@ -359,91 +380,67 @@ async function fetchUSNewGames({
 async function fetchUSGamesOnSale({ all = false } = {}) {
   if (all) return fetchUSAllGames();
   console.log("▶️ Starting US games fetch...");
-  const indices = ["store_game_en_us_title_asc", "store_game_en_us_title_des"];
-  const headers = {
-    "Content-Type": "application/json",
-    "x-algolia-agent": "Algolia for JavaScript (4.23.2); Browser",
-    "x-algolia-application-id": "U3B6GR4UA3",
-    "x-algolia-api-key": "a29c6927638bfd8cee23993e51e721c9",
-  };
-  const queryPrefixes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split("");
-  const hitsPerPage = 100;
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split("");
-  const specialCases = { D: { depth: 2, delayMsBetweenSubqueries: 50 } };
+  const hitsByKey = new Map();
+  let requests = 0;
+  let truncated = 0;
 
-  function expandPrefix(prefix, depth) {
-    let list = [prefix];
-    while (list[0].length < depth) {
-      const next = [];
-      for (const p of list) for (const c of chars) next.push(p + c);
-      list = next;
-    }
-    return list;
-  }
-
-  async function fetchGroup(index, query) {
+  async function fetchQuery(query) {
     let page = 0;
     let nbPages = 1;
-    const groupHits = [];
-    const seen = new Set();
+    let nbHits = 0;
     do {
+      requests += 1;
       const payload = {
         query,
-        filters:
-          '(corePlatforms:"Nintendo Switch" OR corePlatforms:"Nintendo Switch 2") AND (topLevelFilters:"Deals")',
-        hitsPerPage,
+        filters: US_SALE_FILTERS,
+        hitsPerPage: US_SALE_HITS_PER_PAGE,
         page,
       };
       const { data } = await safePost(
-        `https://u3b6gr4ua3-dsn.algolia.net/1/indexes/${index}/query`,
+        `https://u3b6gr4ua3-dsn.algolia.net/1/indexes/${US_ALGOLIA_INDEX}/query`,
         payload,
-        headers
+        US_ALGOLIA_HEADERS
       );
-      const hits = data.hits || [];
-      nbPages = data.nbPages;
-      hits.forEach((hit) => {
+      nbHits = data.nbHits || 0;
+      nbPages = data.nbPages || 0;
+      for (const hit of data.hits || []) {
         const key = keyOf(hit);
-        if (key && !seen.has(key)) {
-          seen.add(key);
-          groupHits.push(hit);
-        }
-      });
-      page++;
-    } while (page < nbPages);
-    await sleep(150);
-    return groupHits;
-  }
-
-  async function fetchPrefix(index, prefix) {
-    const cfg = specialCases[prefix];
-    if (!cfg) return fetchGroup(index, prefix);
-    const targets = expandPrefix(prefix, cfg.depth);
-    const all = [];
-    for (const target of targets) {
-      if (cfg.expandDeeper && cfg.expandDeeper[target]) {
-        const deeper = expandPrefix(target, cfg.expandDeeper[target]);
-        for (const item of deeper) {
-          all.push(...(await fetchGroup(index, item)));
-          if (cfg.delayMsBetweenSubqueries) await sleep(cfg.delayMsBetweenSubqueries);
-        }
-        continue;
+        if (key && !hitsByKey.has(key)) hitsByKey.set(key, hit);
       }
-      all.push(...(await fetchGroup(index, target)));
-      if (cfg.delayMsBetweenSubqueries) await sleep(cfg.delayMsBetweenSubqueries);
-    }
-    return all;
+      page += 1;
+    } while (page < nbPages);
+    return nbHits;
   }
 
-  const allResults = await Promise.all(
-    indices.flatMap((index) => queryPrefixes.map((prefix) => fetchPrefix(index, prefix)))
-  );
-  const combined = allResults.flat();
+  let frontier = [...US_SALE_PREFIX_CHARS];
+  for (let depth = 1; frontier.length; depth += 1) {
+    const prefixes = frontier;
+    const results = await mapWithConcurrency(prefixes, US_SALE_CONCURRENCY, fetchQuery);
+    const next = [];
+    results.forEach((nbHits, index) => {
+      if (nbHits && typeof nbHits === "object" && nbHits.error) {
+        throw new Error(`US sale sweep failed for prefix "${prefixes[index]}": ${nbHits.error}`);
+      }
+      const children = nextUsSalePrefixes(prefixes[index], nbHits);
+      if (nbHits > US_SALE_HITS_PER_PAGE && children.length === 0) {
+        truncated += 1;
+        console.warn(
+          `⚠️ US sale sweep: prefix "${prefixes[index]}" still reports ${nbHits} hits at depth ${depth}; keeping the first ${US_SALE_HITS_PER_PAGE}`
+        );
+      }
+      next.push(...children);
+    });
+    frontier = next;
+  }
 
-  const unique = Array.from(new Map(combined.map((h) => [h.nsuid, h])).values())
+  const unique = Array.from(hitsByKey.values())
     .map(mapUsHit)
     .filter((row) => !isGenericUrlKey(row.urlKey, row.url));
 
-  console.log(`▶️ Completed US games fetch. Total unique: ${unique.length}`);
+  console.log(
+    `▶️ Completed US games fetch. Total unique: ${unique.length} ` +
+      `(requests=${requests}, truncated leaves=${truncated})`
+  );
   return unique;
 }
 
@@ -857,9 +854,13 @@ if (require.main === module) {
 
 module.exports = {
   US_ALL_FILTERS,
+  US_SALE_FILTERS,
+  US_SALE_HITS_PER_PAGE,
+  US_SALE_MAX_PREFIX_DEPTH,
   US_ALGOLIA_INDEX,
   US_RELEASE_INDEX,
   US_NEW_MAX_PAGES,
+  nextUsSalePrefixes,
   fetchUSGamesOnSale,
   fetchUSAllGames,
   fetchUSNewGames,

@@ -170,6 +170,9 @@ jobs:
           is_catalog_changed() {
             case ",$CATALOG_CHANGED," in *",$1,"*) return 0 ;; *) return 1 ;; esac
           }
+          is_sale_changed() {
+            case ",$CHANGED," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+          }
           scrapers=""
           groups=""
           sale_scraped=""
@@ -192,30 +195,53 @@ jobs:
             scraper=$(scraper_for "$region")
             group=$(group_for "$region")
             [ -n "$scraper" ] || continue
+            sale_entry=""
+            catalog_entry=""
+            # PH's catalog walk reads every listing (sale flag included), so it
+            # already refreshes PH's on-sale set and needs no separate pass.
+            ph_catalog=0
             if is_catalog_changed "$region"; then
               case "$scraper" in
                 # PH exposes no newest-first sort, so new titles still need the
                 # full catalog walk; EU/US/JP read only their newest pages.
-                fetchPh.js) entry="$scraper --all --include-all-languages" ;;
+                fetchPh.js)
+                  catalog_entry="$scraper --all --include-all-languages"
+                  ph_catalog=1
+                  ;;
                 *)
                   delta=$(catalog_delta_for "$region")
                   case "$delta" in
-                    ''|*[!0-9]*) entry="$scraper --new" ;;
+                    ''|*[!0-9]*) catalog_entry="$scraper --new" ;;
                     *)
                       if [ "$delta" -gt 0 ]; then
-                        entry="$scraper --new --expect-new $delta"
+                        catalog_entry="$scraper --new --expect-new $delta"
                       else
-                        entry="$scraper --new"
+                        catalog_entry="$scraper --new"
                       fi
                       ;;
                   esac
                   ;;
               esac
               case " $catalog_scraped " in *" $region "*) ;; *) catalog_scraped="$catalog_scraped $region" ;; esac
-            else
-              entry="$scraper"
+            fi
+            # A sale-count change still needs the full sale listing: the
+            # newest-pages delta only re-reads recent releases, so on its own it
+            # can neither see nor clear sales further down the catalogue.
+            if is_sale_changed "$region" && [ "$ph_catalog" = 0 ]; then
+              sale_entry="$scraper"
               case " $sale_scraped " in *" $region "*) ;; *) sale_scraped="$sale_scraped $region" ;; esac
             fi
+            # `|` chains both passes for one region so they never hold the same
+            # region database open as concurrent writers.
+            entry="$sale_entry"
+            if [ -n "$catalog_entry" ]; then
+              if [ -n "$entry" ]; then
+                entry="$entry|$catalog_entry"
+              else
+                entry="$catalog_entry"
+              fi
+            fi
+            test -n "$entry" || entry="$scraper"
             case ";$scrapers;" in *";$entry;"*) ;; *) scrapers="$scrapers;$entry" ;; esac
             case " $groups " in *" $group "*) ;; *) groups="$groups $group" ;; esac
           done
@@ -258,8 +284,15 @@ jobs:
           pids=()
           run_region() {
             local spec="$1"
-            local log="fetch-$(echo "$spec" | tr ' ' '_').log"
-            node $spec >"$log" 2>&1 &
+            local log="fetch-$(echo "$spec" | tr ' |' '__').log"
+            # Steps chained with `|` share one region's database, so they run
+            # one after another inside a single job instead of racing.
+            (
+              IFS='|' read -ra steps <<< "$spec"
+              for step in "${steps[@]}"; do
+                node $step || exit 1
+              done
+            ) >"$log" 2>&1 &
             pids+=("$!:$spec:$log")
           }
           if [ -n "${RUN_SCRIPTS:-}" ]; then
@@ -289,10 +322,6 @@ jobs:
             tail -n 20 "$log" || true
           done
           exit "$failed"
-
-      - name: Backfill missing US genres
-        if: ${{ steps.gate.outputs.run == 'true' }}
-        run: node fetchUs.js --backfill-genres
 
       - name: Merge catalogs
         if: ${{ steps.gate.outputs.run == 'true' }}
@@ -406,7 +435,7 @@ jobs:
           if [ -n "${CATALOG_SCRAPED:-}" ]; then
             change_label="${change_label:+$change_label,}catalog:${CATALOG_SCRAPED}"
           fi
-          scraper_names=$(printf '%s' "${RUN_SCRIPTS:-}" | tr ';' ',' | sed 's/ --include-all-languages//g; s/ --all//g; s/ --new//g; s/ --expect-new [0-9][0-9]*//g')
+          scraper_names=$(printf '%s' "${RUN_SCRIPTS:-}" | sed 's/|/ + /g' | tr ';' ',' | sed 's/ --include-all-languages//g; s/ --all//g; s/ --new//g; s/ --expect-new [0-9][0-9]*//g')
           node refreshLog.js add \
             --trigger "$TRIGGER" \
             --group "$REGION_GROUP" \

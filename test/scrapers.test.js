@@ -202,6 +202,17 @@ test("US newest-titles mode reads the release-date replica index", () => {
   assert.equal(us.US_NEW_MAX_PAGES * 200, 1000);
 });
 
+test("US sale sweep splits any prefix that exceeds Algolia's 1,000-hit cap", () => {
+  // Fits in one response: keep the prefix and move on.
+  assert.deepEqual(us.nextUsSalePrefixes("W", 800, { chars: ["A", "B"] }), []);
+  // Truncated: query the one-character extensions instead of accepting 1,000 hits.
+  assert.deepEqual(us.nextUsSalePrefixes("W", 2786, { chars: ["A", "B"] }), ["WA", "WB"]);
+  // Deep enough: stop splitting so the sweep always terminates.
+  assert.deepEqual(us.nextUsSalePrefixes("WHA", 1500, { maxDepth: 3, chars: ["A"] }), []);
+  assert.equal(us.US_SALE_HITS_PER_PAGE, 1000);
+  assert.ok(us.US_SALE_FILTERS.includes('topLevelFilters:"Deals"'));
+});
+
 test("US product code normalization rejects prose and accepts HAC/BEE codes", () => {
   assert.equal(us.normalizeProductCode("hacpbnba"), null);
   assert.equal(us.normalizeProductCode("HACPB9NBA"), "HACPB9NBA");
