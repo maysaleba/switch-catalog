@@ -76,6 +76,10 @@ function getFilteredPrices(g) {
   return prices;
 }
 
+function isPreorderPrice(price) {
+  return String(price?.sales_status ?? "").trim().toLowerCase() === "preorder";
+}
+
 function isCurrentlyDiscounted(price, now = new Date()) {
   if (
     !price ||
@@ -325,6 +329,7 @@ function buildRowFromSource(g, {
 } = {}) {
   const rawSlug = (g.urlKey || "").trim();
   const prices = getFilteredPrices(g);
+  const isPreorder = Object.values(prices).some(isPreorderPrice);
 
   // On-sale countries: cached discount still active AND (when membership data
   // exists) the latest scraper run still lists the game for that region.
@@ -417,6 +422,7 @@ function buildRowFromSource(g, {
     Popularity: popularity ?? null,
     screenshots: Screenshots,
     onSale,
+    isPreorder,
   };
 
   for (const [code, label] of Object.entries(REGION_KEY_MAP)) {
@@ -488,6 +494,7 @@ module.exports = {
   getEntryKey,
   shouldExcludePrice,
   getFilteredPrices,
+  isPreorderPrice,
   isCurrentlyDiscounted,
   attachPricesFromCache,
   buildNintendoUrl,

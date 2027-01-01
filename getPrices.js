@@ -105,16 +105,22 @@ function hydratePreviousPrices(entries, previous) {
   return copied;
 }
 
+// Pre-orders carry real regular/discount prices before release. They are kept
+// with their `preorder` status so the website can classify and filter them.
+function isPreorderStatus(status) {
+  return String(status ?? "").trim().toLowerCase() === "preorder";
+}
+
 /** Normalize API row */
 function formatPriceRow(row) {
   const status = row?.sales_status || null;
   const reg = row?.regular_price || {};
   const disc = row?.discount_price || {};
   const pickRaw = (p) => (p ? p.raw_value ?? null : null);
-  // `not_found` and `sales_termination` responses still carry a placeholder
-  // regular_price of 0; only "onsale" rows have a real price, so delisted
-  // titles never get stored as free.
-  if (status && status !== "onsale") {
+  // `not_found`, `sales_termination` and `unreleased` responses still carry a
+  // placeholder regular_price of 0; only "onsale" and "preorder" rows have a
+  // real price, so delisted titles never get stored as free.
+  if (status && status !== "onsale" && !isPreorderStatus(status)) {
     return {
       regular: null,
       regular_currency: null,
@@ -251,6 +257,15 @@ function isUnverifiedZeroPrice(entry, country) {
   return p.sales_status !== "onsale";
 }
 
+/**
+ * Cached pre-order rows are time-sensitive: the API flips to `onsale` at
+ * release, and older cache rows (or legacy rows whose pre-order prices were
+ * discarded as nulls) are re-checked on cache-first runs.
+ */
+function isPreorderPrice(price) {
+  return isPreorderStatus(price?.sales_status);
+}
+
 /** Latest on-sale membership per region from catalog.sqlite (null when absent). */
 function loadMembership(folder) {
   const catalogFile = path.join(folder, FILES.catalog);
@@ -300,6 +315,7 @@ function buildCountryBatches(entries, {
     if (onlyMissing) return hasKnownRegular(entry, country);
     if (!hasCachedPrice(entry, country)) return false;
     if (isUnverifiedZeroPrice(entry, country)) return false;
+    if (isPreorderPrice(entry?.prices?.[country])) return false;
     if (!hasAnyPrice(entry, country)) return true;
     const region = COUNTRY_REGION[country];
     if (!region) return true;
@@ -308,7 +324,12 @@ function buildCountryBatches(entries, {
 
   const upsert = (country, id, idx) => {
     if (!active.has(country)) return;
-    if (saleStillActive(entries[idx], country, now)) {
+    // Pre-orders are re-checked even while their discount window is active so
+    // the status flips to "onsale" once the title releases.
+    if (
+      !isPreorderPrice(entries[idx]?.prices?.[country]) &&
+      saleStillActive(entries[idx], country, now)
+    ) {
       skippedActiveKnownSales++;
       return;
     }
@@ -577,6 +598,8 @@ module.exports = {
   hasCachedPrice,
   hasAnyPrice,
   isUnverifiedZeroPrice,
+  isPreorderPrice,
+  isPreorderStatus,
   loadMembership,
   entryInScope,
   mergePriceMaps,

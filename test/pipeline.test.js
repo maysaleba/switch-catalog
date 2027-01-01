@@ -101,6 +101,7 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.equal(rows.length, 2);
   const row = rows.find((item) => item.Slug === "alpha-game-switch");
   assert.equal(row.onSale, true);
+  assert.equal(row.isPreorder, false);
   assert.equal(row.Slug, "alpha-game-switch");
   assert.equal(row.Title, "Alpha Game");
   assert.equal(row.SalePrice, "25");
@@ -187,6 +188,83 @@ test("row builder keeps the US regular price when only another region is on sale
   assert.deepEqual(row.RegularPrices, { AU: "74.95" });
   assert.equal(row.PercentOff, "60%");
   assert.equal(row.SaleEnds, "2026-12-31");
+});
+
+test("row builder keeps pre-order prices and classifies them as pre-order", () => {
+  const merged = [
+    {
+      title: "Preorder Sale Game",
+      urlKey: "preorder-sale-game-switch",
+      platform: "Nintendo Switch",
+      releaseDate: "2027-01-07T00:00:00.000Z",
+      nsuid_us: "70010000129796",
+      active_in_base: true,
+    },
+    {
+      title: "Preorder Full Price Game",
+      urlKey: "preorder-full-game-switch",
+      platform: "Nintendo Switch",
+      releaseDate: "2027-02-11T00:00:00.000Z",
+      nsuid_us: "70010000129797",
+      active_in_base: true,
+    },
+  ];
+  const preorderWindow = {
+    sale_start: "2026-12-31T17:00:00Z",
+    sale_end: "2027-01-25T07:59:59Z",
+    sales_status: "preorder",
+  };
+  const priceCache = [
+    {
+      key: "preorder-sale-game-switch",
+      prices: {
+        US: price({ regular: "4.99", sale: "2.49", ...preorderWindow }),
+        CA: price({
+          regular: "6.99",
+          sale: "3.49",
+          sale_currency: "CAD",
+          ...preorderWindow,
+        }),
+      },
+    },
+    {
+      key: "preorder-full-game-switch",
+      prices: {
+        US: price({
+          regular: "59.99",
+          sale: null,
+          sale_currency: null,
+          sale_start: null,
+          sale_end: null,
+          sales_status: "preorder",
+        }),
+      },
+    },
+  ];
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb: createHltbMatcher([]),
+    metaMap: new Map(),
+    replacements: new Map(),
+    now: new Date("2027-01-02T00:00:00Z"),
+  });
+  const discounted = rows.find((item) => item.Slug === "preorder-sale-game-switch");
+  assert.equal(discounted.isPreorder, true);
+  assert.equal(discounted.onSale, true);
+  assert.equal(discounted.SalePrice, "2.49");
+  assert.equal(discounted.CanadaPrice, "3.49");
+  assert.equal(discounted.Price, "4.99");
+  assert.equal(discounted.PercentOff, "50%");
+  assert.equal(discounted.SaleStarted, "2026-12-31");
+  assert.equal(discounted.SaleEnds, "2027-01-25");
+  assert.deepEqual(discounted.RegularPrices, { US: "4.99", CA: "6.99" });
+
+  // A pre-order without a discount is still classified, priced at regular.
+  const fullPrice = rows.find((item) => item.Slug === "preorder-full-game-switch");
+  assert.equal(fullPrice.isPreorder, true);
+  assert.equal(fullPrice.onSale, false);
+  assert.equal(fullPrice.SalePrice, "59.99");
+  assert.equal(fullPrice.Price, "59.99");
+  assert.equal(fullPrice.SaleStarted, rowBuilder.NO_SALE_START);
 });
 
 test("row builder requires latest scraper membership for an active sale", () => {
@@ -487,7 +565,7 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
   });
 
   // Non-onsale responses carry a placeholder 0 regular price; never store it.
-  for (const status of ["not_found", "sales_termination"]) {
+  for (const status of ["not_found", "sales_termination", "unreleased"]) {
     assert.deepEqual(
       getPrices.formatPriceRow({
         title_id: "2",
@@ -505,6 +583,30 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
       }
     );
   }
+  // Pre-order responses carry real regular/discount prices before release and
+  // keep them, tagged with the preorder status for website classification.
+  assert.deepEqual(
+    getPrices.formatPriceRow({
+      title_id: "70010000129796",
+      sales_status: "preorder",
+      regular_price: { raw_value: "4.99", currency: "USD" },
+      discount_price: {
+        raw_value: "2.49",
+        currency: "USD",
+        start_datetime: "2026-12-31T17:00:00Z",
+        end_datetime: "2027-01-25T07:59:59Z",
+      },
+    }),
+    {
+      regular: "4.99",
+      regular_currency: "USD",
+      sale: "2.49",
+      sale_currency: "USD",
+      sale_start: "2026-12-31T17:00:00Z",
+      sale_end: "2027-01-25T07:59:59Z",
+      sales_status: "preorder",
+    }
+  );
   // A genuine free title is sold ("onsale") at 0 and keeps its zero price.
   assert.equal(
     getPrices.formatPriceRow({
@@ -521,6 +623,40 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
   const cache = getPrices.toPriceCache(entries);
   assert.equal(cache.length, 1);
   assert.equal(cache[0].key, "a-switch");
+});
+
+test("pre-order cache rows are re-checked while their status is time-sensitive", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const preorder = {
+    key: "preorder-switch",
+    urlKey: "preorder-switch",
+    active_in_base: true,
+    nsuid_us: "70010000129796",
+    prices: {
+      US: price({
+        regular: "4.99",
+        sale: "2.49",
+        sale_start: "2026-12-31T17:00:00Z",
+        sale_end: "2027-01-25T07:59:59Z",
+        sales_status: "preorder",
+      }),
+    },
+  };
+  assert.equal(getPrices.isPreorderPrice(preorder.prices.US), true);
+  // Re-checked even though the pre-order discount window is still active.
+  const { countryToIds } = getPrices.buildCountryBatches([preorder], { groupArg: "us", now });
+  assert.ok(countryToIds.US?.includes("70010000129796"));
+
+  // Legacy rows whose pre-order prices were discarded as nulls also get fetched.
+  const wiped = {
+    key: "wiped-preorder-switch",
+    urlKey: "wiped-preorder-switch",
+    active_in_base: true,
+    nsuid_us: "70010000129797",
+    prices: { US: { regular: null, sale: null, sales_status: "preorder" } },
+  };
+  const wipedBatches = getPrices.buildCountryBatches([wiped], { groupArg: "us", now });
+  assert.ok(wipedBatches.countryToIds.US?.includes("70010000129797"));
 });
 
 test("unverified zero-price cache rows are re-checked once", () => {
