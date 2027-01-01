@@ -146,6 +146,49 @@ test("row builder filters active discounts, excluded countries, and applies form
   assert.deepEqual(expired.RegularPrices, {});
 });
 
+test("row builder keeps the US regular price when only another region is on sale", () => {
+  const merged = [
+    {
+      title: "Regional Sale Game",
+      urlKey: "regional-sale-game-switch",
+      platform: "Nintendo Switch",
+      nsuid_us: "70010000001001",
+      nsuid_eu: "70010000001002",
+      active_in_base: true,
+    },
+  ];
+  const priceCache = [
+    {
+      key: "regional-sale-game-switch",
+      prices: {
+        // US is at its regular price; the EU window (AU/CH/...) is the sale.
+        US: price({ regular: "49.99", sale: null, sale_currency: null, sale_start: null, sale_end: null }),
+        AU: price({
+          regular: "74.95",
+          regular_currency: "AUD",
+          sale: "29.98",
+          sale_currency: "AUD",
+        }),
+      },
+    },
+  ];
+  const rows = rowBuilder.buildRows(merged, priceCache, {
+    matchHltb: createHltbMatcher([]),
+    metaMap: new Map(),
+    replacements: new Map(),
+    now: NOW,
+  });
+  const row = rows.find((item) => item.Slug === "regional-sale-game-switch");
+  assert.equal(row.onSale, true);
+  // The US field is the card's US price display: regular price here, not "".
+  assert.equal(row.SalePrice, "49.99");
+  assert.equal(row.Price, "49.99");
+  assert.equal(row.AustraliaPrice, "29.98");
+  assert.deepEqual(row.RegularPrices, { AU: "74.95" });
+  assert.equal(row.PercentOff, "60%");
+  assert.equal(row.SaleEnds, "2026-12-31");
+});
+
 test("row builder requires latest scraper membership for an active sale", () => {
   const merged = [
     {
