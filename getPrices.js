@@ -71,6 +71,34 @@ function mergePriceMaps(existing = {}, incoming = {}, now = Date.now()) {
   return merged;
 }
 
+const COUNTRY_NSUID_FIELD = {
+  US: "nsuid_us",
+  MX: "nsuid_us",
+  BR: "nsuid_us",
+  CA: "nsuid_us",
+  AR: "nsuid_us",
+  AU: "nsuid_eu",
+  NZ: "nsuid_eu",
+  NO: "nsuid_eu",
+  PL: "nsuid_eu",
+  CH: "nsuid_eu",
+  JP: "nsuid_jp",
+  KR: "nsuid_kr",
+  HK: "nsuid_hk",
+};
+
+function countryNsuid(entry, country) {
+  let raw;
+  if (country === "PH") raw = entry?.nsuid_ph ?? entry?.nsuid_as;
+  else {
+    const field = COUNTRY_NSUID_FIELD[country];
+    if (!field) return null;
+    raw = entry?.[field];
+  }
+  const nsuid = normalizeNsuid(raw);
+  return nsuid || null;
+}
+
 function toPriceCache(entries) {
   const byKey = new Map();
   for (const entry of entries) {
@@ -82,14 +110,38 @@ function toPriceCache(entries) {
   return Array.from(byKey.values());
 }
 
-function hydratePreviousPrices(entries, previous) {
+/** key -> country -> regional NSUID that produced each cached price row. */
+function toPriceSources(entries) {
+  const byKey = new Map();
+  for (const entry of entries) {
+    if (entry.active_in_base !== true) continue;
+    const key = getEntryKey(entry);
+    if (!key || Object.keys(entry.prices || {}).length === 0) continue;
+    let byCountry = byKey.get(key);
+    if (!byCountry) {
+      byCountry = {};
+      byKey.set(key, byCountry);
+    }
+    for (const country of Object.keys(entry.prices || {})) {
+      const nsuid = countryNsuid(entry, country);
+      if (nsuid) byCountry[country] = nsuid;
+    }
+  }
+  return byKey;
+}
+
+function hydratePreviousPrices(entries, previous, previousSources = null) {
+  const sourceFor = (key) =>
+    previousSources instanceof Map ? previousSources.get(key) : previousSources?.[key];
   const previousByKey = new Map();
   for (const old of previous || []) {
     const key = old.key || getEntryKey(old);
     if (!key) continue;
+    const existing = previousByKey.get(key);
     previousByKey.set(key, {
       ...old,
-      prices: mergePriceMaps(previousByKey.get(key)?.prices, old.prices),
+      prices: mergePriceMaps(existing?.prices, old.prices),
+      sources: { ...existing?.sources, ...sourceFor(key) },
     });
   }
   let copied = 0;
@@ -97,8 +149,18 @@ function hydratePreviousPrices(entries, previous) {
     if (entry.active_in_base !== true) continue;
     const key = getEntryKey(entry);
     const old = previousByKey.get(key);
-    if (old?.prices) {
-      entry.prices = mergePriceMaps(old.prices, entry.prices);
+    if (!old?.prices) continue;
+    const usable = {};
+    for (const [country, price] of Object.entries(old.prices)) {
+      const oldNsuid = old.sources?.[country];
+      const currentNsuid = countryNsuid(entry, country);
+      // A slug can be remapped to a different regional NSUID by a merge fix;
+      // cached prices fetched for the old NSUID must not follow the slug.
+      if (oldNsuid && oldNsuid !== currentNsuid) continue;
+      usable[country] = price;
+    }
+    if (Object.keys(usable).length) {
+      entry.prices = mergePriceMaps(usable, entry.prices);
       copied++;
     }
   }
@@ -490,7 +552,8 @@ async function run({
   const pricesDbConn = pricesDb.openPrices(folder);
   try {
     const previous = pricesDb.loadPrices(pricesDbConn);
-    const copied = hydratePreviousPrices(entries, previous);
+    const previousSources = pricesDb.loadPriceSources(pricesDbConn);
+    const copied = hydratePreviousPrices(entries, previous, previousSources);
     console.log(`♻️ Reused previous prices for ${copied}/${entries.length} entries`);
 
     const resolvedMembership = membership === undefined ? loadMembership(folder) : membership;
@@ -529,7 +592,8 @@ async function run({
     }
 
     const priceCache = toPriceCache(entries);
-    const rows = pricesDb.replacePrices(pricesDbConn, priceCache, observedAt);
+    const priceSources = toPriceSources(entries);
+    const rows = pricesDb.replacePrices(pricesDbConn, priceCache, observedAt, priceSources);
     const offers = pricesDb.recordOffers(pricesDbConn, priceCache, observedAt);
     console.log(
       `✅ prices.sqlite: ${priceCache.length} entries, ${rows} price rows, ${offers} offer observations`
@@ -604,6 +668,8 @@ module.exports = {
   entryInScope,
   mergePriceMaps,
   toPriceCache,
+  toPriceSources,
+  countryNsuid,
   hydratePreviousPrices,
   formatPriceRow,
   mergeBack,

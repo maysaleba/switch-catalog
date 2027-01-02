@@ -625,6 +625,59 @@ test("getPrices pure helpers reuse active sales and batch by region group", () =
   assert.equal(cache[0].key, "a-switch");
 });
 
+test("price cache drops rows whose regional NSUID was remapped by the merge", () => {
+  const staleEu = price({
+    regular: "94.58",
+    regular_currency: "AUD",
+    sale: "56.74",
+    sale_currency: "AUD",
+    sale_end: "2027-01-05T12:59:59Z",
+  });
+  const previous = [
+    {
+      key: "pack-switch",
+      prices: {
+        US: price({ regular: "2.59", regular_currency: "USD", sale: null, sale_currency: null, sale_start: null, sale_end: null }),
+        AU: staleEu,
+      },
+    },
+  ];
+  const entries = [
+    {
+      key: "pack-switch",
+      urlKey: "pack-switch",
+      active_in_base: true,
+      nsuid_us: "70050000057695",
+      nsuid_eu: "70050000057696",
+      prices: {},
+    },
+  ];
+  // Cached AU price came from the old EU NSUID (a different edition); the
+  // remapped slug must drop it and refetch the pack's own EU NSUID.
+  const remapped = new Map([["pack-switch", { US: "70050000057695", AU: "70010000098625" }]]);
+  assert.equal(getPrices.hydratePreviousPrices(entries, previous, remapped), 1);
+  assert.equal(entries[0].prices.US.regular, "2.59");
+  assert.equal(entries[0].prices.AU, undefined);
+  const now = Date.parse("2026-12-20T00:00:00Z");
+  const batches = getPrices.buildCountryBatches(entries, { groupArg: "eu", now });
+  assert.deepEqual(batches.countryToIds.AU, ["70050000057696"]);
+  getPrices.mergeBack(
+    entries,
+    "AU",
+    [{ title_id: "70050000057696", sales_status: "onsale", regular_price: { raw_value: "3.63", currency: "AUD" } }],
+    { AU: { 70050000057696: [0] } }
+  );
+  assert.deepEqual(
+    getPrices.toPriceSources(entries).get("pack-switch"),
+    { US: "70050000057695", AU: "70050000057696" }
+  );
+
+  const unchanged = [{ ...entries[0], prices: {} }];
+  const same = new Map([["pack-switch", { US: "70050000057695", AU: "70050000057696" }]]);
+  getPrices.hydratePreviousPrices(unchanged, previous, same);
+  assert.equal(unchanged[0].prices.AU.sale, "56.74");
+});
+
 test("pre-order cache rows are re-checked while their status is time-sensitive", () => {
   const now = Date.parse("2027-01-02T00:00:00Z");
   const preorder = {
@@ -734,6 +787,7 @@ test("getPrices run writes cache and offers using an injected fetcher", async (t
   const db = pricesDb.openPrices(folder);
   try {
     assert.equal(pricesDb.loadPrices(db)[0].prices.US.sale, "5");
+    assert.equal(pricesDb.loadPriceSources(db).get("game-switch").US, "70010000000001");
     assert.ok(pricesDb.countOffers(db) >= 5);
   } finally {
     close(db);

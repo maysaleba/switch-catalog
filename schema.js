@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS prices(
   sale_start TEXT,
   sale_end TEXT,
   sales_status TEXT,
+  nsuid TEXT,
   checked_at TEXT NOT NULL,
   PRIMARY KEY(key, country)
 ) WITHOUT ROWID;

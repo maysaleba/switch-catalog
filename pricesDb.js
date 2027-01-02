@@ -7,6 +7,7 @@ const { entryKey } = require("./slug");
 function openPrices(folder) {
   const db = open("prices", PRICES, folder);
   ensureColumn(db, "prices", "sales_status", "TEXT");
+  ensureColumn(db, "prices", "nsuid", "TEXT");
   return db;
 }
 
@@ -43,15 +44,27 @@ function toEntries(entries) {
   return Array.from(entries || [], ([key, prices]) => ({ key, prices }));
 }
 
-/** Replace the current price cache with this run's active entries. */
-function replacePrices(db, entries, checkedAt = new Date().toISOString()) {
+/**
+ * Replace the current price cache with this run's active entries.
+ * `sources` optionally maps key -> country -> NSUID that produced the price so
+ * later runs can drop cached prices when the merge remaps the title's NSUID.
+ */
+function replacePrices(db, entries, checkedAt = new Date().toISOString(), sources = null) {
   const list = toEntries(entries);
   const insert = db.prepare(
     `INSERT INTO prices(key, country, regular, regular_currency, sale, sale_currency,
-       sale_start, sale_end, sales_status, checked_at)
+       sale_start, sale_end, sales_status, nsuid, checked_at)
      VALUES (@key, @country, @regular, @regular_currency, @sale, @sale_currency,
-       @sale_start, @sale_end, @sales_status, @checked_at)`
+       @sale_start, @sale_end, @sales_status, @nsuid, @checked_at)`
   );
+  const sourceFor = (key, country) => {
+    if (!sources) return null;
+    const byCountry = sources instanceof Map ? sources.get(key) : sources[key];
+    const value = byCountry?.[country];
+    if (value == null) return null;
+    const text = String(value).trim();
+    return text || null;
+  };
   const run = db.transaction(() => {
     db.prepare("DELETE FROM prices").run();
     let rows = 0;
@@ -70,6 +83,7 @@ function replacePrices(db, entries, checkedAt = new Date().toISOString()) {
           sale_start: raw.sale_start != null ? String(raw.sale_start) : null,
           sale_end: raw.sale_end != null ? String(raw.sale_end) : null,
           sales_status: raw.sales_status != null ? String(raw.sales_status) : null,
+          nsuid: sourceFor(key, country),
           checked_at: checkedAt,
         });
         rows += 1;
@@ -78,6 +92,21 @@ function replacePrices(db, entries, checkedAt = new Date().toISOString()) {
     return rows;
   });
   return run();
+}
+
+/** Map key -> country -> NSUID recorded with the current price cache rows. */
+function loadPriceSources(db) {
+  const map = new Map();
+  for (const row of db.prepare("SELECT key, country, nsuid FROM prices").all()) {
+    if (!row.nsuid) continue;
+    let byCountry = map.get(row.key);
+    if (!byCountry) {
+      byCountry = {};
+      map.set(row.key, byCountry);
+    }
+    byCountry[row.country] = row.nsuid;
+  }
+  return map;
 }
 
 /** Append/refresh offer history without discarding older observations. */
@@ -126,6 +155,7 @@ function countOffers(db) {
 module.exports = {
   openPrices,
   loadPrices,
+  loadPriceSources,
   replacePrices,
   recordOffers,
   countOffers,
